@@ -46,6 +46,9 @@ python3 MXray.py domains.txt
 # CSV with auto-detected email column
 python3 MXray.py subscribers.csv csv
 
+# CSV with an explicit email or domain column
+python3 MXray.py subscribers.csv csv --column recipientDomain
+
 # Resume a large run from row 150000
 python3 MXray.py subscribers.csv csv 150000
 
@@ -74,6 +77,7 @@ python3 MXray.py subscribers.csv csv --whois
 | `--catch-all` | Enable low-volume SMTP catch-all probing against MX hosts |
 | `--dns-only` | Skip website checks and only use DNS plus optional SMTP probing |
 | `--whois` | Enable WHOIS / registry-age enrichment for organizational domains |
+| `--column NAME` | Analyze the named CSV column instead of auto-detecting it |
 
 ### Input Formats
 
@@ -84,7 +88,7 @@ anotherdomain.org
 someone@healthcare.edu
 ```
 
-**CSV file** — The tool auto-detects the email column by header name (`email`, `e-mail`, `email_address`) or by scanning for `@` in the first data row. It also auto-detects engagement columns (`time since last engagement`, `opens`, `clicks`) if present.
+**CSV file** — The tool auto-detects the email or domain column from common recipient headers and the first data row. Use `--column NAME` when an export contains multiple address-like columns. It also auto-detects engagement columns (`time since last engagement`, `opens`, `clicks`) if present.
 
 ## Output
 

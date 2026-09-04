@@ -463,7 +463,7 @@ class EmailDomainAnalyzer:
 
         exact_candidates = [
             "email", "e-mail", "email_address", "email address",
-            "recipient", "recipient_email", "recipient email",
+            "recipient_email", "recipient email",
             "envelope.targets", "envelope.target",
             "mailingList.address".lower()
         ]
@@ -471,30 +471,53 @@ class EmailDomainAnalyzer:
             if candidate in normalized:
                 return normalized.index(candidate), header[normalized.index(candidate)]
 
+        def sample_matches(index: int) -> bool:
+            if peek_row is None or index >= len(peek_row):
+                return True
+            value = str(peek_row[index]).strip()
+            return not value or self.extract_domain(value) is not None
+
+        # "recipient" is sometimes a display name or internal identifier, so
+        # only trust it when the first populated value looks usable.
+        if "recipient" in normalized:
+            index = normalized.index("recipient")
+            if sample_matches(index):
+                return index, header[index]
+
         domain_candidates = [
             "recipientdomain", "recipient_domain", "recipient domain",
             "domain", "domain.name"
         ]
         for candidate in domain_candidates:
             if candidate in normalized:
-                return normalized.index(candidate), header[normalized.index(candidate)]
+                index = normalized.index(candidate)
+                if sample_matches(index):
+                    return index, header[index]
 
         weighted_contains = [
             ("recipient", 100),
             ("target", 90),
             ("email", 80),
             ("domain", 40),
-            ("sender", -50),
-            ("from", -30),
-            ("envelope.sender", -80),
         ]
+        excluded_contains = ("sender", "from", "envelope.sender")
         best_index = -1
         best_score = -10**9
         for i, col in enumerate(normalized):
+            if any(token in col for token in excluded_contains):
+                continue
+
             score = 0
             for token, weight in weighted_contains:
                 if token in col:
                     score += weight
+
+            # A fuzzy header match is only useful when the sampled value is
+            # actually an email address or domain. This prevents metadata such
+            # as recipient_count or recipient_status from winning by name alone.
+            if not sample_matches(i):
+                continue
+
             if score > best_score:
                 best_score = score
                 best_index = i
@@ -502,8 +525,13 @@ class EmailDomainAnalyzer:
             return best_index, header[best_index]
 
         if peek_row:
+            # Prefer address-like values whose headers do not identify them as
+            # sender metadata, even when those columns appear later in the row.
             for i, val in enumerate(peek_row):
-                if '@' in str(val):
+                col = normalized[i] if i < len(normalized) else ""
+                if any(token in col for token in excluded_contains):
+                    continue
+                if self.extract_domain(str(val)):
                     return i, header[i] if i < len(header) else ""
             for i, val in enumerate(peek_row):
                 if self.extract_domain(str(val)):
@@ -2037,7 +2065,14 @@ def main():
         if sys.platform == 'win32':
              asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
         
-        asyncio.run(analyzer.process_entries_async(input_file, file_type, email_column, output_csv, skip_rows=skip_rows))
+        asyncio.run(analyzer.process_entries_async(
+            input_file,
+            file_type,
+            email_column,
+            output_csv,
+            skip_rows=skip_rows,
+            email_column_name=args.email_column_name,
+        ))
         
         elapsed = time.time() - start
 
