@@ -24,7 +24,8 @@ Given an input file of email addresses or domains, the tool runs a full diagnost
 At the email level, it also flags:
 
 - **Role accounts** — info@, admin@, postmaster@, sales@, etc.
-- **Disposamail patterns** — Exactly 10-character local parts matching the Spamhaus "letters then numbers" stuffed-address pattern
+- **Disposamail candidate pattern** — Exactly 10 ASCII-alphanumeric local-part characters containing 5–7 letters and 3–5 digits in any order, paired with a short `.com` domain not on the exact provider-exclusion list
+- **Four-word research pattern** — Four nonempty ASCII-alphabetic, hyphen-separated local-part tokens within the 64-character mailbox limit, recorded separately without adding risk points
 - **Engagement risk** — If engagement columns are present in the CSV, flags never-engaged, 12+ month stale, and 18+ month recycled trap risk addresses
 
 ## Requirements
@@ -152,11 +153,12 @@ One row per input row. Preserves all original columns and appends the domain-lev
 | Field | Description |
 |-------|-------------|
 | `is_role_account` | Local part matches a known role account (info, admin, postmaster, etc.) |
-| `is_disposamail_pattern` | 10-char local part matching Spamhaus stuffed-address pattern |
+| `is_disposamail_pattern` | `Candidate` when the LHS plus short `.com` structural pattern matches and the domain is not on the exact provider-exclusion list; otherwise `False`; no score impact |
 | `engagement_risk` | Risk flag based on engagement data (if columns are present) |
 | `email_risk_score` | Combined mailbox-level risk score from 0-100 |
 | `email_risk_level` | `Low`, `Medium`, `High`, or `Critical` |
 | `email_risk_factors` | Pipe-delimited explanation of the email-level score |
+| `is_four_word_pattern` | Four nonempty ASCII-alphabetic, hyphen-separated local-part tokens; syntax-only research flag with no score impact |
 
 ## Configuration
 
@@ -174,8 +176,21 @@ Tunable constants at the top of the script:
 | `WHOIS_TIMEOUT` | 8s | WHOIS connection / response timeout |
 | `MAX_HTML_SIZE` | 128 KB | Max HTML bytes read per website check |
 | `CHECK_WEBSITE` | `True` | Set to `False` for DNS-only runs (much faster) |
+| `DISPOSAMAIL_RHS_MAX_LABEL_LENGTH` | `12` | Provisional maximum length for the candidate pattern's `.com` domain label |
 
 DNS resolution uses Google (8.8.8.8), Cloudflare (1.1.1.1), and Quad9 (9.9.9.9) public resolvers by default.
+
+### Address-pattern interpretation
+
+These address-shape fields are heuristics for review and measurement. They do not prove that an address is disposable or a spam trap, and they are not standalone suppression instructions.
+
+- `Candidate` means the currently machine-testable structural pieces matched; it is not a confidence claim about mailbox ownership.
+- The LHS rule interprets “5–7 letters, 3–5 numbers” as character counts in any order. Confirm whether Spamhaus instead meant an alphabetic block followed by a numeric block.
+- Listed consumer-provider domains are excluded by exact domain membership; this list is not exhaustive. A custom domain is not excluded merely because it uses Google or Microsoft MX infrastructure.
+- The 12-character RHS limit is provisional. The code does not attempt to label a domain as linguistic "nonsense" without a validated model or examples.
+- The four-word flag currently tests the LHS independently; it does not inherit the first pattern's `.com` or consumer-provider conditions unless further examples support that relationship.
+- Both address patterns are intentionally unscored while evidence is collected. Corroborate them with acquisition, confirmation, complaint, bounce, engagement, domain, and cluster evidence before acting.
+- Compatibility note: `is_disposamail_pattern` now emits `Candidate`/`False`; the former `Strong`/`Weak` values represented broader, unsupported behavior and are no longer emitted. The new four-word field is appended after the pre-existing email-level columns.
 
 ## MX Rules
 

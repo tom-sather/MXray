@@ -55,6 +55,7 @@ SMTP_TIMEOUT = 8           # SMTP connect / read timeout
 WHOIS_TIMEOUT = 8          # WHOIS connect / read timeout
 MAX_HTML_SIZE = 128 * 1024 # Stop reading HTML after 128KB to avoid OOM
 CHECK_WEBSITE = True       # Flip to False for DNS-only runs
+DISPOSAMAIL_RHS_MAX_LABEL_LENGTH = 12  # Provisional "fairly short" .com SLD cutoff
 
 PROCESS_ID = str(uuid.uuid4())[:8]
 
@@ -260,9 +261,13 @@ class EmailDomainAnalyzer:
             "list", "listserv", "majordomo", "owner",
         }
 
-        # ----- Disposamail / stuffed address pattern (per Spamhaus guidance) -----
-        # Exactly 10 characters: 5-7 letters followed by 3-5 numbers, domain usually .com
-        self.DISPOSAMAIL_REGEX = re.compile(r'^[a-z]{5,7}[0-9]{3,5}$')
+        # ----- Candidate disposable-address shapes (per Spamhaus guidance) -----
+        # The first pattern is count-based: exactly 10 ASCII alphanumeric characters,
+        # with 5-7 letters and 3-5 digits in any order. The RHS checks live in
+        # is_disposamail_pattern() because the domain is part of the observation.
+        self.DISPOSAMAIL_LHS_REGEX = re.compile(r'^[a-z0-9]{10}$')
+        # This unproven pattern is observation-only and intentionally adds no score.
+        self.FOUR_WORD_LOCAL_REGEX = re.compile(r'^(?=.{7,64}$)[a-z]+(?:-[a-z]+){3}$')
 
         # ----- Typo detection: canonical consumer mailbox domains (MAGY 2025) -----
         # Legitimate domains that happen to be within edit distance 1 of a MAGY domain
@@ -347,6 +352,21 @@ class EmailDomainAnalyzer:
             "yahoo.nl", "yahoo.no", "yahoo.pl", "yahoo.pt", "yahoo.ro",
             "yahoo.se", "yahoo.sk", "ygm.com", "ymail.com",
         }
+
+        # Exact-domain exclusions for the disposable-address shape. Do not exclude
+        # every domain hosted by Google/Microsoft: custom domains can use their MX.
+        self.DISPOSAMAIL_EXEMPT_DOMAINS = (
+            self.CANONICAL_CONSUMER_DOMAINS
+            | self.TYPO_EXEMPT_DOMAINS
+            | {
+                "126.com", "163.com", "duck.com", "fastmail.com", "fastmail.fm",
+                "foxmail.com", "hey.com", "hushmail.com", "inbox.com",
+                "mailfence.com", "naver.com", "pm.me", "proton.me",
+                "protonmail.com", "qq.com", "rediffmail.com", "runbox.com",
+                "sina.com", "sohu.com", "tuta.com", "tutanota.com", "yandex.com",
+                "yandex.ru", "zoho.com", "zohomail.com",
+            }
+        )
 
         # Index by TLD for fast lookup
         self._canonical_by_tld: Dict[str, List[str]] = {}
@@ -1027,22 +1047,74 @@ class EmailDomainAnalyzer:
         local = email.split('@')[0].lower().strip()
         return local in self.ROLE_ACCOUNTS
 
-    def is_disposamail_pattern(self, email: str) -> bool:
-        """Check for disposamail-stuffed pattern per Spamhaus guidance.
+    @staticmethod
+    def split_email_address(email: str) -> Optional[Tuple[str, str]]:
+        """Return normalized local/domain parts for simple, unquoted addresses."""
+        if not isinstance(email, str):
+            return None
+        normalized = email.lower().strip()
+        if normalized.count('@') != 1:
+            return None
+        local, domain = normalized.rsplit('@', 1)
+        if not local or not domain or domain.startswith('.') or domain.endswith('.') or '..' in domain:
+            return None
+        if len(domain) > 253 or '.' not in domain:
+            return None
+        labels = domain.split('.')
+        if any(
+            not (1 <= len(label) <= 63)
+            or not re.fullmatch(r'[a-z0-9](?:[a-z0-9-]*[a-z0-9])?', label)
+            for label in labels
+        ):
+            return None
+        return local, domain
 
-        Pattern: exactly 10 chars, 5-7 letters then 3-5 numbers, domain usually .com
-        e.g. johnson8274@gmail.com, michael927@yahoo.com, roberts1234@aol.com
-        Returns True for strong match (.com domain), 'Weak' for non-.com domains.
+    def is_disposamail_pattern(self, email: str) -> bool:
+        """Check the confirmed structural parts of a candidate disposamail pattern.
+
+        A match has a 10-character ASCII-alphanumeric LHS containing 5-7 letters
+        and 3-5 digits in any order. Its organizational domain has a provisional
+        short (<=12 character) .com label and is not in the exact provider-exclusion
+        set or local allowlist. "Nonsense" is deliberately not inferred here.
+
+        This is a review signal, not proof of a disposable address or spam trap.
         """
-        if '@' not in email:
+        parts = self.split_email_address(email)
+        if parts is None:
             return False
-        parts = email.lower().strip().split('@')
-        local = parts[0]
-        domain = parts[1] if len(parts) > 1 else ''
-        if len(local) != 10 or not self.DISPOSAMAIL_REGEX.match(local):
+        local, domain = parts
+        if not self.DISPOSAMAIL_LHS_REGEX.fullmatch(local):
             return False
-        # .com domains are high confidence per Spamhaus
-        return True if domain.endswith('.com') else 'Weak'
+
+        letters = sum('a' <= char <= 'z' for char in local)
+        digits = sum('0' <= char <= '9' for char in local)
+        if not (5 <= letters <= 7 and 3 <= digits <= 5 and letters + digits == 10):
+            return False
+
+        organizational_domain = self.get_organizational_domain(domain)
+        if not organizational_domain.endswith('.com'):
+            return False
+        if domain in self.DISPOSAMAIL_EXEMPT_DOMAINS or organizational_domain in self.DISPOSAMAIL_EXEMPT_DOMAINS:
+            return False
+        if domain in self.allowlisted_domains or organizational_domain in self.allowlisted_domains:
+            return False
+
+        rhs_label = organizational_domain[:-4]
+        if not (1 <= len(rhs_label) <= DISPOSAMAIL_RHS_MAX_LABEL_LENGTH):
+            return False
+        if rhs_label.startswith('xn--'):
+            return False
+        if not re.fullmatch(r'[a-z0-9](?:[a-z0-9-]*[a-z0-9])?', rhs_label):
+            return False
+        return True
+
+    def is_four_word_pattern(self, email: str) -> bool:
+        """Flag an unproven four-hyphenated-token LHS for shadow analysis only."""
+        parts = self.split_email_address(email)
+        if parts is None:
+            return False
+        local, _ = parts
+        return bool(self.FOUR_WORD_LOCAL_REGEX.fullmatch(local))
 
     def parse_engagement_months(self, time_str: str) -> Optional[int]:
         """Parse 'X Years, Y Months' string into total months. Returns None if unparseable."""
@@ -1057,12 +1129,14 @@ class EmailDomainAnalyzer:
     def assess_email_flags(self, email: str, row: list, header: list,
                            engagement_col: int, opens_col: int, clicks_col: int,
                            domain_result: Optional[dict] = None) -> dict:
-        """Generate email-level flags: role account, disposamail pattern, engagement risk."""
+        """Generate email-level flags: role account, address patterns, engagement risk."""
         disposamail_result = self.is_disposamail_pattern(email)
-        # True = strong match (.com), 'Weak' = pattern match but non-.com domain
         flags = {
             "is_role_account": self.is_role_account(email),
-            "is_disposamail_pattern": "Strong" if disposamail_result is True else ("Weak" if disposamail_result == 'Weak' else False),
+            # The RHS "nonsense" qualifier is not machine-defined, so this remains
+            # an observation-only candidate rather than a scored confidence label.
+            "is_disposamail_pattern": "Candidate" if disposamail_result else False,
+            "is_four_word_pattern": self.is_four_word_pattern(email),
             "engagement_risk": "",
             "email_risk_score": 0,
             "email_risk_level": "",
@@ -1093,12 +1167,6 @@ class EmailDomainAnalyzer:
             elif months is not None and months >= 12 and total_engagement == 0:
                 flags["engagement_risk"] = "Stale (12+ months, no engagement)"
 
-        # Compound risk: disposamail pattern + no engagement = higher confidence
-        if flags["is_disposamail_pattern"] in ("Strong", "Weak") and flags["engagement_risk"] in (
-            "Never Engaged", "Recycled Trap Risk (18+ months, no engagement)"
-        ):
-            flags["engagement_risk"] += f" + Disposamail Pattern ({flags['is_disposamail_pattern']})"
-
         score = 0
         factors: List[str] = []
 
@@ -1116,10 +1184,6 @@ class EmailDomainAnalyzer:
 
         if flags["is_role_account"]:
             add(10, "Role account")
-        if flags["is_disposamail_pattern"] == "Strong":
-            add(30, "Strong disposamail pattern")
-        elif flags["is_disposamail_pattern"] == "Weak":
-            add(15, "Weak disposamail pattern")
 
         engagement_risk = flags["engagement_risk"]
         if engagement_risk.startswith("Never Engaged"):
@@ -1772,7 +1836,8 @@ class EmailDomainAnalyzer:
         # Email-level flags (appended per-row in the email CSV only)
         fieldnames_email_flags = [
             "is_role_account", "is_disposamail_pattern", "engagement_risk",
-            "email_risk_score", "email_risk_level", "email_risk_factors"
+            "email_risk_score", "email_risk_level", "email_risk_factors",
+            "is_four_word_pattern"
         ]
 
         # Engagement column indices (auto-detected from header)
