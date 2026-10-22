@@ -187,7 +187,15 @@ class EmailDomainAnalyzer:
             # Known trap-adjacent infrastructure
             "mail.haoo.com", "mail.wabblywabble.com", "mail.wallywatts.com",
             "hubblehost.com",
+            # Syllable+digit sign-up poisoning domains (Masterworks, Oct 2026)
+            "mail.topexample.com", "mail.turnproxy.com",
         ]
+
+        # MX host IPs shared by rotating disposable domains. Matching on IP
+        # catches new domains that reuse the server under a fresh mail.<domain>.
+        self.DISPOSABLE_MX_IPS = {
+            "157.230.65.184",  # topexample.com / turnproxy.com
+        }
 
         # Known trap / suspicious MX infrastructure
         # These are specific MX hostnames seen on spam trap and honeypot domains
@@ -274,6 +282,9 @@ class EmailDomainAnalyzer:
         self.TYPO_EXEMPT_DOMAINS = {
             "mail.com", "gmx.com", "gmx.net", "gmx.de",
             "aim.com",   # 1 edit from aol.com but is a real Yahoo property
+            "aon.at",    # Established A1-hosted mailbox domain, not aol.at
+            "my.com",    # myMail mailbox domain, not me.com
+            "uol.com.br",  # Established UOL Mail domain, not aol.com.br
         }
 
         # MAGY 2025 canonical consumer mailbox domains
@@ -780,9 +791,16 @@ class EmailDomainAnalyzer:
         )
 
         mx_intel = self.analyze_mx_infrastructure(mx_records)
+        # Only resolve unclassified MX hosts; known providers never need it.
+        mx_ips: List[str] = []
+        if mx_intel["mx_category"] == "Custom":
+            hosts = [mx for mx in mx_records if mx != "NULL-MX"]
+            resolved = await asyncio.gather(*(self.check_a(mx) for mx in hosts))
+            mx_ips = sorted({ip for ips in resolved for ip in ips})
         return {
             "domain": domain,
             "mx_records": mx_records,
+            "mx_ips": mx_ips,
             "mx_category": mx_intel["mx_category"],
             "mx_provider": mx_intel["mx_provider"],
             "mx_family": mx_intel["mx_family"],
@@ -898,12 +916,12 @@ class EmailDomainAnalyzer:
 
     def _parse_whois_created_at(self, response: str) -> Optional[datetime]:
         patterns = [
-            r"(?im)^creation date:\s*(.+)$",
-            r"(?im)^created on:\s*(.+)$",
-            r"(?im)^created:\s*(.+)$",
-            r"(?im)^registered on:\s*(.+)$",
-            r"(?im)^domain registration date:\s*(.+)$",
-            r"(?im)^registration time:\s*(.+)$"
+            r"(?im)^\s*creation date:\s*(.+)$",
+            r"(?im)^\s*created on:\s*(.+)$",
+            r"(?im)^\s*created:\s*(.+)$",
+            r"(?im)^\s*registered on:\s*(.+)$",
+            r"(?im)^\s*domain registration date:\s*(.+)$",
+            r"(?im)^\s*registration time:\s*(.+)$"
         ]
         for pattern in patterns:
             m = re.search(pattern, response)
@@ -927,6 +945,55 @@ class EmailDomainAnalyzer:
                 except Exception:
                     continue
         return None
+
+    def _domain_age_result(self, created_at: datetime, details: str) -> dict:
+        now = datetime.utcnow()
+        if created_at.tzinfo is not None:
+            created_naive = created_at.astimezone().replace(tzinfo=None)
+        else:
+            created_naive = created_at
+        age_days = max((now - created_naive).days, 0)
+        age_years = age_days // 365
+        age_months = (age_days % 365) // 30
+        return {
+            "domain_age": f"{age_years} Years, {age_months} Months",
+            "domain_created_at": created_naive.strftime("%Y-%m-%d"),
+            "domain_age_days": age_days,
+            "whois_status": "ok",
+            "whois_details": details
+        }
+
+    @staticmethod
+    def _parse_rdap_created_at(payload: dict) -> Optional[datetime]:
+        for event in payload.get("events", []) or []:
+            if str(event.get("eventAction", "")).lower() == "registration":
+                raw = str(event.get("eventDate", "")).replace("Z", "+00:00")
+                try:
+                    return datetime.fromisoformat(raw)
+                except ValueError:
+                    return None
+        return None
+
+    async def _rdap_lookup(self, domain: str) -> Optional[dict]:
+        """Fallback registration-date lookup via the rdap.org bootstrap redirector."""
+        if self.session is None:
+            return None
+        try:
+            async with self.session.get(
+                f"https://rdap.org/domain/{domain}",
+                # rdap.org returns 403 to aiohttp's default User-Agent
+                headers={"Accept": "application/rdap+json", "User-Agent": "MXray/1.0 (+rdap fallback)"},
+                timeout=aiohttp.ClientTimeout(total=WHOIS_TIMEOUT),
+            ) as resp:
+                if resp.status != 200:
+                    return None
+                payload = await resp.json(content_type=None)
+        except Exception:
+            return None
+        created_at = self._parse_rdap_created_at(payload)
+        if created_at is None:
+            return None
+        return self._domain_age_result(created_at, f"RDAP: {resp.url.host}")
 
     async def check_whois(self, domain: str) -> dict:
         if not self.enable_whois:
@@ -970,21 +1037,7 @@ class EmailDomainAnalyzer:
                             "whois_details": f"WHOIS response from {whois_server} did not include a parseable creation date"
                         }
                     else:
-                        now = datetime.utcnow()
-                        if created_at.tzinfo is not None:
-                            created_naive = created_at.astimezone().replace(tzinfo=None)
-                        else:
-                            created_naive = created_at
-                        age_days = max((now - created_naive).days, 0)
-                        age_years = age_days // 365
-                        age_months = (age_days % 365) // 30
-                        result = {
-                            "domain_age": f"{age_years} Years, {age_months} Months",
-                            "domain_created_at": created_naive.strftime("%Y-%m-%d"),
-                            "domain_age_days": age_days,
-                            "whois_status": "ok",
-                            "whois_details": f"WHOIS server: {whois_server}"
-                        }
+                        result = self._domain_age_result(created_at, f"WHOIS server: {whois_server}")
             except Exception as e:
                 result = {
                     "domain_age": "Unknown",
@@ -993,6 +1046,12 @@ class EmailDomainAnalyzer:
                     "whois_status": "error",
                     "whois_details": f"{type(e).__name__}: {e}"
                 }
+
+            if result["whois_status"] != "ok":
+                # Many registries (e.g. .info) dropped port-43 WHOIS; RDAP still answers.
+                rdap_result = await self._rdap_lookup(domain)
+                if rdap_result is not None:
+                    result = rdap_result
 
         WHOIS_CACHE.set(cache_key, result)
         return result
@@ -1006,6 +1065,17 @@ class EmailDomainAnalyzer:
             if any(pat in ml for pat in self.DISPOSABLE_MX_PATTERNS):
                 return True
         return False
+
+    @staticmethod
+    def is_receive_only_policy(spf_record: Optional[str], dmarc_record: Optional[str]) -> bool:
+        """SPF authorizes no senders and DMARC rejects: the domain exists to
+        collect mail, never send it (trap, harvester, private throwaway)."""
+        if not spf_record or not dmarc_record:
+            return False
+        if spf_record.lower().split() != ["v=spf1", "-all"]:
+            return False
+        m = re.search(r"(?:^|;)\s*p\s*=\s*([a-z]+)", dmarc_record.lower())
+        return bool(m and m.group(1) == "reject")
 
     def is_trap_mx(self, mx_records: List[str]) -> bool:
         """Check if MX records match known spam trap infrastructure."""
@@ -1359,6 +1429,11 @@ class EmailDomainAnalyzer:
         mx_risk_tier = result.get("mx_risk_tier", "")
         catch_all_status = result.get("catch_all_status", "")
         website_status = result.get("website_status", "")
+        mx_signal_flags = {
+            flag.strip().lower()
+            for flag in str(result.get("mx_signal_flags", "")).split("|")
+            if flag.strip()
+        }
 
         if status == "Trap":
             add(90, "Known trap MX infrastructure")
@@ -1413,13 +1488,17 @@ class EmailDomainAnalyzer:
             add(5, "WHOIS lookup inconclusive")
         if mx_category == "Custom" and not result.get("has_spf") and not result.get("has_dmarc"):
             add(18, "Custom MX with no SPF or DMARC")
+        if mx_category == "Custom" and result.get("is_receive_only"):
+            add(25, "Receive-only domain on custom MX (SPF -all, DMARC p=reject)")
         if mx_category == "Custom" and website_status in ("dead", "error", "unknown"):
             add(12, "Custom MX with weak or missing web presence")
         if catch_all_status == "accept_all" and mx_risk_tier in ("elevated", "high"):
             add(15, "Catch-all on elevated-risk MX infrastructure")
         if catch_all_status == "accept_all" and not result.get("has_dmarc"):
             add(8, "Catch-all without DMARC")
-        if mx_family and any(tag in result.get("mx_signal_flags", "") for tag in ["forwarding", "routing", "alias"]):
+        if mx_family and mx_signal_flags.intersection(
+            {"forwarding", "forwarding-like", "routing", "alias", "aliasing"}
+        ):
             add(8, f"Forwarding-style MX family ({mx_family})")
         if result.get("override_status") == "known_bad":
             add(60, "Known-bad domain override")
@@ -1435,8 +1514,8 @@ class EmailDomainAnalyzer:
             add(8, "Cohort typo anomaly")
         if result.get("cohort_risky_cluster_anomaly"):
             add(8, "Cohort risky-cluster anomaly")
-        if result.get("historical_status_changed"):
-            add(10, "Risk changed since previous run")
+        # A change can be an improvement or a deterioration, so expose it as
+        # history metadata without automatically increasing the current score.
         if result.get("historical_seen_before") and result.get("historical_last_risk_level") in ("High", "Critical"):
             add(6, "Previously risky in history")
 
@@ -1636,11 +1715,16 @@ class EmailDomainAnalyzer:
 
         mx_list = list(mx_records) if isinstance(mx_records, list) else []
         ns_list = list(ns_records) if isinstance(ns_records, list) else []
+        disposable_ips = sorted(set(dns_result.get("mx_ips") or []) & self.DISPOSABLE_MX_IPS)
 
         # Detect null MX (RFC 7505: "MX 0 ." means domain rejects all mail)
         is_null_mx = mx_list == ["NULL-MX"]
+        is_receive_only = (
+            has_mx and not is_null_mx
+            and self.is_receive_only_policy(dns_result.get("spf_record"), dns_result.get("dmarc_record"))
+        )
 
-        is_disposable = self.is_disposable_mx(mx_list)
+        is_disposable = self.is_disposable_mx(mx_list) or bool(disposable_ips)
         is_trap = self.is_trap_mx(mx_list)
         is_parked_infra, parked_reason = self.is_parked_infrastructure(mx_list, ns_list)
         is_possible_typo, typo_match = self.detect_typo_domain(domain)
@@ -1663,6 +1747,7 @@ class EmailDomainAnalyzer:
             "catch_all_status": "skipped",
             "catch_all_details": "Catch-all probe not run",
             "is_disposable_mx": is_disposable,
+            "is_receive_only": is_receive_only,
             "is_trap_mx": is_trap,
             "possible_typo_of": typo_match,
             "domain_age": domain_age,
@@ -1709,7 +1794,10 @@ class EmailDomainAnalyzer:
             result["reason"] = "MX matches known spam trap infrastructure"
         elif is_disposable:
             result["status"] = "Disposable"
-            result["reason"] = "Domain appears to use disposable email provider"
+            if disposable_ips:
+                result["reason"] = f"MX resolves to known disposable mail IP {', '.join(disposable_ips)}"
+            else:
+                result["reason"] = "Domain appears to use disposable email provider"
         elif website_status == "parked":
             result["status"] = "Parked"
             result["reason"] = "Website appears parked/for sale via HTTP"

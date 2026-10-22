@@ -473,13 +473,22 @@
       "patterns": [".tryninja.io"]
     },
     {
-      "name": "HostedEmail",
+      "name": "OpenSRS Hosted Email",
       "family": "hostedemail.com",
-      "category": "Suspicious MX",
-      "risk_tier": "high",
-      "risk_weight": 34,
-      "flags": ["suspicious", "suppression-cluster"],
+      "category": "Mailbox Provider",
+      "risk_tier": "low",
+      "risk_weight": 0,
+      "flags": ["hosted-mail", "reseller"],
       "patterns": [".hostedemail.com"]
+    },
+    {
+      "name": "Synacor",
+      "family": "syn-alias.com",
+      "category": "Mailbox Provider",
+      "risk_tier": "low",
+      "risk_weight": 0,
+      "flags": ["hosted-mail", "isp-mail"],
+      "patterns": [".syn-alias.com"]
     },
     {
       "name": "NameBright Mail",

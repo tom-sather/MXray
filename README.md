@@ -139,7 +139,7 @@ One row per unique domain with fields:
 | `historical_seen_before` | Whether the domain existed in the local history file |
 | `historical_last_risk_level` | Previous risk level from history |
 | `historical_last_risk_score` | Previous risk score from history |
-| `historical_status_changed` | Whether status or risk level changed since history |
+| `historical_status_changed` | Whether status or risk level changed since history; reported as context without adding risk points |
 | `status` | Final classification: `Valid`, `Invalid`, `Parked`, `Trap`, `Disposable`, `Suspicious`, `Unknown` |
 | `reason` | Human-readable explanation of the status |
 | `risk_score` | Domain spam-trap / deliverability risk score from 0-100 |
@@ -217,6 +217,8 @@ The tool is designed for large list processing (100K–1M+ rows). Key design cho
 - **Resolver recycling** — Periodically resets the DNS resolver between chunks to prevent pycares file descriptor exhaustion
 - **Fail-fast website cache** — Dead/errored sites are cached separately to avoid re-checking
 - **Second-pass scoring** — Unique domains are processed first, then cohort/cluster/history signals are applied before final CSV export
+
+History changes are informational because a change may be an improvement or a deterioration. A domain whose previous recorded level was `High` or `Critical` retains a small historical-risk weight, but the change itself does not raise the score.
 
 ## Catch-All Notes
 

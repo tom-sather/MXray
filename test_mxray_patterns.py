@@ -67,6 +67,7 @@ class AddressPatternTests(unittest.TestCase):
             "abcde12345@icloud.com",
             "abcde12345@mail.com",
             "abcde12345@gmx.com",
+            "abcde12345@my.com",
             "abcde12345@protonmail.com",
             "abcde12345@fastmail.com",
             "abcde12345@zoho.com",
@@ -97,6 +98,59 @@ class AddressPatternTests(unittest.TestCase):
         )
         self.assertTrue(
             self.analyzer.is_disposamail_pattern("abcde12345@abcdefghijkl.com")
+        )
+
+    def test_typo_detection_exempts_legitimate_near_matches(self):
+        for domain in ("aon.at", "my.com", "uol.com.br"):
+            with self.subTest(domain=domain):
+                self.assertEqual(
+                    self.analyzer.detect_typo_domain(domain),
+                    (False, ""),
+                )
+
+    def test_typo_detection_still_flags_gmail_misspelling(self):
+        self.assertEqual(
+            self.analyzer.detect_typo_domain("gmai.com"),
+            (True, "gmail.com"),
+        )
+
+    def test_legitimate_shared_mail_hosts_use_low_risk_provider_rules(self):
+        cases = {
+            "mx.netins.net.cust.b.hostedemail.com": "OpenSRS Hosted Email",
+            "mx.armstrong.syn-alias.com": "Synacor",
+        }
+
+        for mx_host, provider in cases.items():
+            with self.subTest(mx_host=mx_host):
+                result = self.analyzer.analyze_mx_infrastructure([mx_host])
+                self.assertEqual(result["mx_provider"], provider)
+                self.assertEqual(result["mx_category"], "Mailbox Provider")
+                self.assertEqual(result["mx_risk_tier"], "low")
+                self.assertEqual(result["mx_rule_weight"], 0)
+                self.assertNotIn("suspicious", result["mx_signal_flags"])
+                self.assertNotIn("forwarding", result["mx_signal_flags"])
+
+        synacor = self.analyzer.analyze_mx_infrastructure(
+            ["mx.armstrong.syn-alias.com"]
+        )
+        _, _, factors = self.analyzer.score_domain_risk({
+            **synacor,
+            "status": "Valid",
+            "has_mx": True,
+            "has_a": True,
+            "has_spf": True,
+            "has_dmarc": True,
+            "website_status": "live",
+            "catch_all_status": "skipped",
+            "is_trap_mx": False,
+            "is_disposable_mx": False,
+            "possible_typo_of": "",
+            "domain_age": "Known",
+            "domain_age_days": 1000,
+            "whois_status": "ok",
+        })
+        self.assertFalse(
+            any("Forwarding-style MX family" in factor for factor in factors)
         )
 
     def test_disposamail_rejects_malformed_addresses(self):
@@ -291,6 +345,204 @@ class EmailCsvSchemaTests(unittest.IsolatedAsyncioTestCase):
             rows[1][-len(expected_suffix):],
             ["False", "Candidate", "", "0", "Low", "", "False"],
         )
+
+
+class RiskRegressionTests(unittest.TestCase):
+    def setUp(self):
+        with patch.object(
+            MXray.EmailDomainAnalyzer,
+            "load_simple_domain_file",
+            return_value=set(),
+        ), patch.object(
+            MXray.EmailDomainAnalyzer,
+            "load_history_index",
+            return_value={},
+        ):
+            self.analyzer = MXray.EmailDomainAnalyzer(check_website=False)
+
+    def test_history_change_is_report_only_and_scoring_is_stable(self):
+        self.analyzer.history_cache = {
+            "example.com": {
+                "risk_level": "High",
+                "risk_score": 70,
+                "status": "Valid",
+            }
+        }
+        result = {
+            "domain": "example.com",
+            "status": "Valid",
+            "risk_score": 40,
+            "risk_level": "Medium",
+            "risk_factors": "",
+            "mx_category": "Mailbox Provider",
+            "mx_provider": "Example Mail",
+            "mx_family": "example.net",
+            "mx_risk_tier": "low",
+            "mx_signal_flags": "hosted-mail",
+            "mx_rule_weight": 40,
+            "has_mx": True,
+            "has_a": True,
+            "has_spf": True,
+            "has_dmarc": True,
+            "website_status": "live",
+            "catch_all_status": "skipped",
+            "is_trap_mx": False,
+            "is_disposable_mx": False,
+            "possible_typo_of": "",
+            "domain_age": "Known",
+            "domain_age_days": 1000,
+            "whois_status": "ok",
+            "override_status": "",
+            "override_reason": "",
+        }
+        domain_results = {"example.com": result}
+
+        first_summary = self.analyzer.finalize_domain_results(domain_results)
+        first_output = (
+            result["risk_score"],
+            result["risk_level"],
+            result["risk_factors"],
+            result["historical_status_changed"],
+        )
+        second_summary = self.analyzer.finalize_domain_results(domain_results)
+        second_output = (
+            result["risk_score"],
+            result["risk_level"],
+            result["risk_factors"],
+            result["historical_status_changed"],
+        )
+
+        self.assertEqual(first_summary, second_summary)
+        self.assertEqual(first_output, second_output)
+        self.assertEqual(first_output[:2], (46, "Medium"))
+        self.assertTrue(first_output[3])
+        self.assertIn("Previously risky in history", first_output[2])
+        self.assertNotIn("Risk changed since previous run", first_output[2])
+
+
+class ConfigurationRegressionTests(unittest.TestCase):
+    def setUp(self):
+        with patch.object(
+            MXray.EmailDomainAnalyzer,
+            "load_history_index",
+            return_value={},
+        ):
+            self.analyzer = MXray.EmailDomainAnalyzer(check_website=False)
+
+    def test_my_com_allowlist_overrides_suppression_entry(self):
+        self.assertIn("my.com", self.analyzer.allowlisted_domains)
+        self.assertIn("my.com", self.analyzer.known_bad_domains)
+        result = {"domain": "my.com"}
+
+        self.analyzer.apply_domain_overrides(result)
+
+        self.assertEqual(result["override_status"], "allowlisted")
+
+    def test_gmai_com_remains_known_bad_and_h_email_remains_trap_mx(self):
+        self.assertNotIn("gmai.com", self.analyzer.allowlisted_domains)
+        self.assertIn("gmai.com", self.analyzer.known_bad_domains)
+        result = {"domain": "gmai.com"}
+
+        self.analyzer.apply_domain_overrides(result)
+
+        self.assertEqual(result["override_status"], "known_bad")
+        self.assertTrue(self.analyzer.is_trap_mx(["mx.h-email.net"]))
+
+
+class SignupPoisoningSignalTests(unittest.TestCase):
+    def setUp(self):
+        with patch.object(
+            MXray.EmailDomainAnalyzer,
+            "load_simple_domain_file",
+            return_value=set(),
+        ), patch.object(
+            MXray.EmailDomainAnalyzer,
+            "load_history_index",
+            return_value={},
+        ):
+            self.analyzer = MXray.EmailDomainAnalyzer(check_website=False)
+
+    def dns_result(self, domain, mx, mx_ips, spf=None, dmarc=None):
+        return {
+            "domain": domain,
+            "mx_records": [mx],
+            "mx_ips": mx_ips,
+            "ns_records": ["ns1.example.net"],
+            "mx_category": "Custom",
+            "mx_provider": "Custom",
+            "mx_family": domain,
+            "mx_risk_tier": "contextual",
+            "mx_signal_flags": "",
+            "mx_rule_weight": 5,
+            "spf_record": spf,
+            "dmarc_record": dmarc,
+            "has_mx": True,
+            "has_a": True,
+            "has_spf": spf is not None,
+            "has_dmarc": dmarc is not None,
+        }
+
+    def test_known_disposable_mx_ip_marks_rotated_domain_disposable(self):
+        dns_result = self.dns_result("freshrotation.com", "mail.freshrotation.com", ["157.230.65.184"])
+
+        result = self.analyzer.analyze_domain(dns_result, {"status": "dead"}, {})
+
+        self.assertEqual(result["status"], "Disposable")
+        self.assertIn("157.230.65.184", result["reason"])
+        self.assertEqual(result["risk_level"], "Critical")
+
+    def test_receive_only_policy_requires_bare_spf_fail_and_dmarc_reject(self):
+        reject = "v=DMARC1; p=reject; adkim=s; aspf=s"
+        self.assertTrue(self.analyzer.is_receive_only_policy("v=spf1 -all", reject))
+        self.assertFalse(self.analyzer.is_receive_only_policy("v=spf1 include:_spf.google.com -all", reject))
+        self.assertFalse(self.analyzer.is_receive_only_policy("v=spf1 -all", "v=DMARC1; p=none; sp=reject"))
+        self.assertFalse(self.analyzer.is_receive_only_policy("v=spf1 -all", None))
+
+    def test_receive_only_custom_mx_adds_risk(self):
+        dns_result = self.dns_result(
+            "sorainegate.info", "mail.sorainegate.info", ["5.10.213.85"],
+            spf="v=spf1 -all", dmarc="v=DMARC1; p=reject; adkim=s; aspf=s",
+        )
+
+        result = self.analyzer.analyze_domain(dns_result, {"status": "live"}, {})
+
+        self.assertTrue(result["is_receive_only"])
+        self.assertIn("Receive-only domain on custom MX", result["risk_factors"])
+
+
+class WhoisParsingTests(unittest.TestCase):
+    def setUp(self):
+        with patch.object(
+            MXray.EmailDomainAnalyzer,
+            "load_simple_domain_file",
+            return_value=set(),
+        ), patch.object(
+            MXray.EmailDomainAnalyzer,
+            "load_history_index",
+            return_value={},
+        ):
+            self.analyzer = MXray.EmailDomainAnalyzer(check_website=False)
+
+    def test_verisign_indented_creation_date_parses(self):
+        response = (
+            "   Domain Name: TOPEXAMPLE.COM\r\n"
+            "   Creation Date: 2022-08-04T18:38:15Z\r\n"
+        )
+
+        created_at = self.analyzer._parse_whois_created_at(response)
+
+        self.assertEqual(created_at.strftime("%Y-%m-%d"), "2022-08-04")
+
+    def test_rdap_registration_event_parses(self):
+        payload = {"events": [
+            {"eventAction": "last changed", "eventDate": "2026-10-16T00:00:00Z"},
+            {"eventAction": "registration", "eventDate": "2026-10-15T09:12:00Z"},
+        ]}
+
+        created_at = self.analyzer._parse_rdap_created_at(payload)
+
+        self.assertEqual(created_at.strftime("%Y-%m-%d"), "2026-10-15")
+
 
 if __name__ == "__main__":
     unittest.main()
