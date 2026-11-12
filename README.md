@@ -166,8 +166,9 @@ Tunable constants at the top of the script:
 
 | Constant | Default | Description |
 |----------|---------|-------------|
-| `DNS_CONCURRENCY` | 500 | Max concurrent DNS queries |
-| `HTTP_CONCURRENCY` | 80 | Max concurrent HTTP requests |
+| `DNS_CONCURRENCY` | 50 | Max concurrent DNS queries (override with `--dns-concurrency`) |
+| `DNS_QPS` | 100 | Max DNS queries per second, retries included (override with `--dns-qps`, 0 = unlimited) |
+| `HTTP_CONCURRENCY` | 40 | Max concurrent HTTP requests |
 | `SMTP_CONCURRENCY` | 20 | Max concurrent SMTP catch-all probes |
 | `WHOIS_CONCURRENCY` | 20 | Max concurrent WHOIS lookups |
 | `QUERY_TIMEOUT` | 5s | DNS query timeout |

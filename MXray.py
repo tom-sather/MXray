@@ -46,8 +46,9 @@ warnings.filterwarnings("ignore", message="Exception ignored from cffi callback"
 
 # Concurrency limits and Timeouts
 QUERY_TIMEOUT = 5          # DNS lifetime per query (seconds)
-DNS_CONCURRENCY = 500      # Max concurrent DNS queries (macOS friendly limit)
-HTTP_CONCURRENCY = 80      # Max concurrent HTTP/site checks
+DNS_CONCURRENCY = 50       # Max concurrent DNS queries (kept low: every query is a new NAT entry on the router)
+DNS_QPS = 100              # Max DNS queries started per second, retries included (0 = unlimited)
+HTTP_CONCURRENCY = 40      # Max concurrent HTTP/site checks
 SMTP_CONCURRENCY = 20      # Max concurrent SMTP catch-all probes
 WHOIS_CONCURRENCY = 20     # Max concurrent WHOIS lookups
 CONN_TIMEOUT = 5           # HTTP connection & read timeout - super aggressive for speed
@@ -139,12 +140,41 @@ def _is_one_edit_away(a: str, b: str) -> bool:
 
 
 # --------------------------------------------------------
+# Rate limiting
+# --------------------------------------------------------
+
+class RateLimiter:
+    """Spaces out calls so at most `rate` start per second.
+
+    Each UDP DNS query leaves a connection-tracking entry on the home router
+    for ~30s or more after it completes, so capping concurrency alone still
+    lets a fast run create thousands of entries per second. This caps the
+    rate itself. Single event loop only (no await between read and update).
+    """
+
+    def __init__(self, rate: float):
+        self.interval = 1.0 / rate if rate and rate > 0 else 0.0
+        self._next_slot = 0.0
+
+    async def wait(self):
+        if not self.interval:
+            return
+        now = asyncio.get_running_loop().time()
+        slot = max(now, self._next_slot)
+        self._next_slot = slot + self.interval
+        if slot > now:
+            await asyncio.sleep(slot - now)
+
+
+# --------------------------------------------------------
 # Analyzer
 # --------------------------------------------------------
 
 class EmailDomainAnalyzer:
-    def __init__(self, enable_catch_all: bool = False, check_website: bool = CHECK_WEBSITE, enable_whois: bool = False):
-        self.dns_semaphore = asyncio.Semaphore(DNS_CONCURRENCY)
+    def __init__(self, enable_catch_all: bool = False, check_website: bool = CHECK_WEBSITE, enable_whois: bool = False,
+                 dns_concurrency: int = DNS_CONCURRENCY, dns_qps: float = DNS_QPS):
+        self.dns_semaphore = asyncio.Semaphore(max(1, dns_concurrency))
+        self.dns_rate_limiter = RateLimiter(dns_qps)
         self.http_semaphore = asyncio.Semaphore(HTTP_CONCURRENCY)
         self.smtp_semaphore = asyncio.Semaphore(SMTP_CONCURRENCY)
         self.whois_semaphore = asyncio.Semaphore(WHOIS_CONCURRENCY)
@@ -578,6 +608,7 @@ class EmailDomainAnalyzer:
             try:
                 if attempt > 0:
                     await asyncio.sleep(0.5 * attempt)
+                await self.dns_rate_limiter.wait()
                 return await self.resolver.resolve(domain, qtype)
             except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer, dns.resolver.NoNameservers):
                 raise
@@ -2190,6 +2221,19 @@ def main():
             dest="email_column_name",
             help="CSV column name to analyze, e.g. recipient or recipientDomain"
         )
+        parser.add_argument(
+            "--dns-qps",
+            type=float,
+            default=DNS_QPS,
+            help=f"Max DNS queries per second (default {DNS_QPS}; 0 = unlimited). "
+                 "Raise only on a network that can take it; high rates can knock over a home router."
+        )
+        parser.add_argument(
+            "--dns-concurrency",
+            type=int,
+            default=DNS_CONCURRENCY,
+            help=f"Max concurrent DNS queries (default {DNS_CONCURRENCY})"
+        )
         args = parser.parse_args()
 
         input_file = args.input_file
@@ -2200,7 +2244,9 @@ def main():
         analyzer = EmailDomainAnalyzer(
             enable_catch_all=args.enable_catch_all,
             check_website=not args.dns_only,
-            enable_whois=args.whois
+            enable_whois=args.whois,
+            dns_concurrency=args.dns_concurrency,
+            dns_qps=args.dns_qps
         )
 
         output_csv = analyzer.generate_output_filename(input_file)
@@ -2211,6 +2257,7 @@ def main():
         print(f"Website checks: {'off' if args.dns_only else 'on'}")
         print(f"Catch-all probing: {'on' if args.enable_catch_all else 'off'}")
         print(f"WHOIS enrichment: {'on' if args.whois else 'off'}")
+        print(f"DNS throttle: {args.dns_qps:g} queries/sec, {args.dns_concurrency} concurrent")
 
         start = time.time()
         
