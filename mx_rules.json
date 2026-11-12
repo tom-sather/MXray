@@ -289,7 +289,7 @@
       "category": "Suspicious MX",
       "risk_tier": "elevated",
       "risk_weight": 28,
-      "flags": ["suspicious", "suppression-cluster"],
+      "flags": ["suspicious", "suppression-cluster", "trap-seen"],
       "patterns": [".mailerhost.net"]
     },
     {
@@ -304,19 +304,19 @@
     {
       "name": "Inbound-MX",
       "family": "inbound-mx.net",
-      "category": "Suspicious MX",
-      "risk_tier": "elevated",
-      "risk_weight": 24,
-      "flags": ["suspicious", "suppression-cluster"],
-      "patterns": [".inbound-mx.net"]
+      "category": "Trap Network",
+      "risk_tier": "high",
+      "risk_weight": 50,
+      "flags": ["trap", "known-bad", "typo-domain-sink"],
+      "patterns": [".inbound-mx.net", ".inbound-mx.org"]
     },
     {
       "name": "HostedMXServer",
       "family": "hostedmxserver.com",
-      "category": "Suspicious MX",
+      "category": "Trap Network",
       "risk_tier": "high",
-      "risk_weight": 35,
-      "flags": ["suspicious", "suppression-cluster", "parking-adjacent"],
+      "risk_weight": 50,
+      "flags": ["trap", "known-bad", "typo-domain-sink", "parking-adjacent"],
       "patterns": [".hostedmxserver.com"]
     },
     {
@@ -536,12 +536,12 @@
       "patterns": ["recv1.erinn.biz", "recv2.erinn.biz", "recv3.erinn.biz", "recv4.erinn.biz", "recv6.erinn.biz", "recv7.erinn.biz", "recv8.erinn.biz", "recv100.erinn.biz", "recv101.erinn.biz", "erinn.biz", "erinn-email.org"]
     },
     {
-      "name": "Jellyfish",
+      "name": "Jellyfish (Namecheap filtering)",
       "family": "jellyfish.systems",
-      "category": "Trap Network",
-      "risk_tier": "high",
-      "risk_weight": 50,
-      "flags": ["trap", "known-bad"],
+      "category": "Hosting Mail",
+      "risk_tier": "contextual",
+      "risk_weight": 8,
+      "flags": ["shared-hosting", "registrar-mail"],
       "patterns": ["mx1-hosting.jellyfish.systems", "mx2-hosting.jellyfish.systems", "mx3-hosting.jellyfish.systems"]
     },
     {
@@ -563,13 +563,103 @@
       "patterns": ["catchservers.net", "catchservers.com", "brushemail.com"]
     },
     {
+      "name": "Above.com Parking MX",
+      "family": "above.com",
+      "category": "Trap Network",
+      "risk_tier": "high",
+      "risk_weight": 50,
+      "flags": ["trap", "known-bad", "parking", "live-mx"],
+      "patterns": ["park-mx.above.com"]
+    },
+    {
+      "name": "SpamCop",
+      "family": "spamcop.net",
+      "category": "Trap Network",
+      "risk_tier": "high",
+      "risk_weight": 50,
+      "flags": ["trap", "known-bad"],
+      "patterns": [".spamcop.net"]
+    },
+    {
+      "name": "JunkEmailFilter Tarbaby",
+      "family": "junkemailfilter.com",
+      "category": "Trap Network",
+      "risk_tier": "high",
+      "risk_weight": 50,
+      "flags": ["trap", "known-bad"],
+      "patterns": ["tarbaby.junkemailfilter.com"]
+    },
+    {
+      "name": "MXGuarddog Honeypot",
+      "family": "ik2.com",
+      "category": "Trap Network",
+      "risk_tier": "high",
+      "risk_weight": 50,
+      "flags": ["trap", "known-bad", "honeypot"],
+      "patterns": ["honeypot.21.ik2.com"]
+    },
+    {
+      "name": "MXGuarddog",
+      "family": "ik2.com",
+      "category": "Security Gateway",
+      "risk_tier": "low",
+      "risk_weight": 0,
+      "flags": ["gateway"],
+      "patterns": [".ik2.com", ".ik2.eu", ".ik2.io"]
+    },
+    {
+      "name": "ORI Spamtrap",
+      "family": "ori.net",
+      "category": "Trap Network",
+      "risk_tier": "high",
+      "risk_weight": 50,
+      "flags": ["trap", "known-bad"],
+      "patterns": ["spamtrap01.ori.net"]
+    },
+    {
+      "name": "ORI Catch-All Gate",
+      "family": "ori.net",
+      "category": "Trap Network",
+      "risk_tier": "high",
+      "risk_weight": 35,
+      "flags": ["trap", "catch-all"],
+      "patterns": ["gate01.ori.net", "mail.ori.net"]
+    },
+    {
+      "name": "RecoverHost",
+      "family": "recoverhost.com",
+      "category": "Trap Network",
+      "risk_tier": "high",
+      "risk_weight": 35,
+      "flags": ["trap", "typo-domain-sink"],
+      "patterns": [".recoverhost.com"]
+    },
+    {
+      "name": "TNet Graymail",
+      "family": "tnetconsulting.net",
+      "category": "Trap Network",
+      "risk_tier": "high",
+      "risk_weight": 35,
+      "flags": ["trap", "graymail-sink"],
+      "patterns": ["graymail.tnetconsulting.net"]
+    },
+    {
+      "name": "OutsideServer",
+      "family": "outsideserver.com",
+      "category": "Suspicious MX",
+      "risk_tier": "elevated",
+      "risk_weight": 28,
+      "flags": ["suspicious", "trap-seen"],
+      "patterns": [".outsideserver.com"]
+    },
+    {
       "name": "Parking MX",
       "family": "parking",
       "category": "Parking",
       "risk_tier": "high",
       "risk_weight": 40,
       "flags": ["parking"],
-      "patterns": ["park-mx.above.com", "sedoparking.com", "parkingcrew.net", "bodis.com", "fabulous.com"]
+      "patterns": ["sedoparking.com", "parkingcrew.net", "bodis.com", "fabulous.com"]
     }
   ]
 }

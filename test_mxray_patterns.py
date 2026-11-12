@@ -449,6 +449,152 @@ class ConfigurationRegressionTests(unittest.TestCase):
         self.assertTrue(self.analyzer.is_trap_mx(["mx.h-email.net"]))
 
 
+class TrapHostRuleTests(unittest.TestCase):
+    """Trap MX hosts from the Sept 2026 trap identification work."""
+
+    def setUp(self):
+        with patch.object(
+            MXray.EmailDomainAnalyzer,
+            "load_simple_domain_file",
+            return_value=set(),
+        ), patch.object(
+            MXray.EmailDomainAnalyzer,
+            "load_history_index",
+            return_value={},
+        ):
+            self.analyzer = MXray.EmailDomainAnalyzer(check_website=False)
+
+    def analyze(self, domain, mx, ns="ns1.example.net"):
+        intel = self.analyzer.analyze_mx_infrastructure([mx])
+        dns_result = {
+            "domain": domain,
+            "mx_records": [mx],
+            "mx_ips": [],
+            "ns_records": [ns],
+            "spf_record": None,
+            "dmarc_record": None,
+            "has_mx": True,
+            "has_a": True,
+            "has_spf": False,
+            "has_dmarc": False,
+            **intel,
+        }
+        return self.analyzer.analyze_domain(dns_result, {}, {})
+
+    def test_confirmed_trap_hosts_return_trap_with_expected_weight(self):
+        cases = {
+            "park-mx.above.com": 50,
+            "mail.h-email.net": None,  # pre-existing trap pattern, no provider rule
+            "mx203.inbound-mx.net": 50,
+            "mx203.inbound-mx.org": 50,
+            "mx156.hostedmxserver.com": 50,
+            "vmx5.spamcop.net": 50,
+            "tarbaby.junkemailfilter.com": 50,
+            "honeypot.21.ik2.com": 50,
+            "spamtrap01.ori.net": 50,
+            "gate01.ori.net": 35,
+            "mail.ori.net": 35,
+            "mx1.recoverhost.com": 35,
+            "graymail.tnetconsulting.net": 35,
+        }
+        for mx_host, weight in cases.items():
+            with self.subTest(mx_host=mx_host):
+                result = self.analyze("typo-example.com", mx_host)
+                self.assertTrue(result["is_trap_mx"])
+                self.assertEqual(result["status"], "Trap")
+                self.assertEqual(result["risk_level"], "Critical")
+                if weight is not None:
+                    self.assertEqual(result["mx_category"], "Trap Network")
+                    self.assertEqual(result["mx_risk_tier"], "high")
+                    self.assertEqual(result["mx_rule_weight"], weight)
+
+    def test_trap_mx_outranks_parking_signals(self):
+        # park-mx.above.com used to return Parked because parking was tested first.
+        result = self.analyze("gmial-example.com", "park-mx.above.com")
+        self.assertEqual(result["status"], "Trap")
+
+        # A trap MX on a domain whose nameservers are a parking service is still a trap.
+        result = self.analyze(
+            "gmail-example.comgmail.com",
+            "mx156.hostedmxserver.com",
+            ns="ns1.sedoparking.com",
+        )
+        self.assertEqual(result["status"], "Trap")
+
+    def test_plain_parking_still_returns_parked(self):
+        result = self.analyze("forsale-example.com", "mail.sedoparking.com")
+        self.assertFalse(result["is_trap_mx"])
+        self.assertEqual(result["status"], "Parked")
+
+        result = self.analyze(
+            "forsale-example.com", "mx.example.net", ns="ns1.bodis.com"
+        )
+        self.assertEqual(result["status"], "Parked")
+
+    def test_jellyfish_is_ordinary_namecheap_filtering_not_a_trap(self):
+        for n in (1, 2, 3):
+            mx_host = f"mx{n}-hosting.jellyfish.systems"
+            with self.subTest(mx_host=mx_host):
+                result = self.analyze("smallbiz-example.com", mx_host)
+                self.assertFalse(result["is_trap_mx"])
+                self.assertEqual(result["status"], "Valid")
+                self.assertEqual(result["mx_category"], "Hosting Mail")
+                self.assertEqual(result["mx_risk_tier"], "contextual")
+                self.assertEqual(result["mx_rule_weight"], 8)
+                self.assertNotIn("trap", result["mx_signal_flags"])
+
+    def test_mxguarddog_customers_are_low_risk_and_not_caught_by_honeypot_rule(self):
+        for mx_host in ("mx1.ik2.com", "example.com.2.ik2.com", "mx.ik2.eu", "mx.ik2.io"):
+            with self.subTest(mx_host=mx_host):
+                result = self.analyze("realcustomer-example.org", mx_host)
+                self.assertFalse(result["is_trap_mx"])
+                self.assertEqual(result["status"], "Valid")
+                self.assertEqual(result["mx_provider"], "MXGuarddog")
+                self.assertEqual(result["mx_risk_tier"], "low")
+                self.assertEqual(result["mx_rule_weight"], 0)
+
+        honeypot = self.analyzer.analyze_mx_infrastructure(["honeypot.21.ik2.com"])
+        self.assertEqual(honeypot["mx_provider"], "MXGuarddog Honeypot")
+
+    def test_other_junkemailfilter_hosts_are_not_traps(self):
+        for mx_host in ("plato.junkemailfilter.com", "mxbackup.junkemailfilter.com", "mx.junkemailfilter.com"):
+            with self.subTest(mx_host=mx_host):
+                result = self.analyze("realcustomer-example.org", mx_host)
+                self.assertFalse(result["is_trap_mx"])
+                self.assertNotEqual(result["status"], "Trap")
+
+    def test_single_confirmation_hosts_stay_elevated_not_trap(self):
+        for mx_host in ("mx4.outsideserver.com", "mail4.outsideserver.com", "mx.mailerhost.net"):
+            with self.subTest(mx_host=mx_host):
+                result = self.analyze("typo-example.net", mx_host)
+                self.assertFalse(result["is_trap_mx"])
+                self.assertNotEqual(result["status"], "Trap")
+                self.assertEqual(result["mx_risk_tier"], "elevated")
+                self.assertEqual(result["mx_rule_weight"], 28)
+
+
+class KnownBadListTests(unittest.TestCase):
+    def setUp(self):
+        with patch.object(
+            MXray.EmailDomainAnalyzer,
+            "load_history_index",
+            return_value={},
+        ):
+            self.analyzer = MXray.EmailDomainAnalyzer(check_website=False)
+
+    def test_confirmed_trap_domains_are_loaded_and_none_is_a_real_mailbox_domain(self):
+        known_bad = self.analyzer.load_simple_domain_file("domain_known_bad.csv")
+        self.assertGreaterEqual(len(known_bad), 180)
+        for domain in ("optoline.net", "roadunner.com", "gmal.cm", "aol.coml.com"):
+            self.assertIn(domain, known_bad)
+        self.assertFalse(known_bad & self.analyzer.CANONICAL_CONSUMER_DOMAINS)
+        self.assertFalse(known_bad & self.analyzer.allowlisted_domains)
+
+        result = {"domain": "optoline.net"}
+        self.analyzer.apply_domain_overrides(result)
+        self.assertEqual(result["override_status"], "known_bad")
+
+
 class SignupPoisoningSignalTests(unittest.TestCase):
     def setUp(self):
         with patch.object(

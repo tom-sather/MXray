@@ -9,7 +9,7 @@ Given an input file of email addresses or domains, the tool runs a full diagnost
 1. **DNS lookups** — MX, A, NS, SPF, and DMARC (with cascading organizational domain fallback)
 2. **MX provider classification** — Maps MX records to ~40 known providers (Google, Microsoft, Yahoo, Proofpoint, Mimecast, Barracuda, etc.)
 3. **Website check** — HTTP fetch with parking page detection, SEO spam/gambling detection, and hacked medical site identification
-4. **Spam trap detection** — Matches MX records against known trap infrastructure (Erinn network, jellyfish.systems, emaildbox.pro, catchservers, etc.)
+4. **Spam trap detection** — Matches MX records against known trap infrastructure (Erinn network, emaildbox.pro, catchservers, park-mx.above.com, inbound-mx, etc.). A trap MX outranks parking signals.
 5. **Disposable email detection** — Identifies disposable/throwaway MX providers (Mailinator, Guerrilla Mail, TempMail, etc.)
 6. **Parked domain detection** — Via MX patterns, NS patterns, and HTTP content analysis
 7. **Typo detection** — Damerau-Levenshtein distance-1 matching against the MAGY 2025 canonical consumer domain list (Gmail, Outlook, Yahoo, iCloud, and ~300 regional variants)

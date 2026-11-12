@@ -236,18 +236,34 @@ class EmailDomainAnalyzer:
             "recv8.erinn.biz", "recv100.erinn.biz", "recv101.erinn.biz",
             # Other known trap infrastructure
             "h-email.net", "mx.mail-data.net",
-            "mx1-hosting.jellyfish.systems", "mx2-hosting.jellyfish.systems",
-            "mx3-hosting.jellyfish.systems",
+            # NOTE: mx*-hosting.jellyfish.systems is deliberately NOT here. It is
+            # Namecheap's ordinary filtering MX with real mailboxes behind it.
             "mx1.emaildbox.pro", "mx2.emaildbox.pro", "mx3.emaildbox.pro",
             "mx4.emaildbox.pro", "mx5.emaildbox.pro",
             # Catch-all trap servers
             "catchservers.net", "catchservers.com",
             "brushemail.com",
+            # Confirmed by trap-network hits landing on addresses at these hosts
+            # (Sept 2026 trap identification work).
+            # Parking with a live MX is a trap: this host answers mail for typo domains.
+            "park-mx.above.com",
+            "inbound-mx.net", "inbound-mx.org",
+            "hostedmxserver.com",
+            "spamcop.net",
+            # Only these exact hosts. The rest of junkemailfilter.com and ik2.com
+            # (MXGuarddog) filter mail for real customers.
+            "tarbaby.junkemailfilter.com",
+            "honeypot.21.ik2.com",
+            "spamtrap01.ori.net",
+            # Catch-all sinks for dead / squatted typo domains
+            "gate01.ori.net", "mail.ori.net",
+            "recoverhost.com",
+            "graymail.tnetconsulting.net",
         ]
 
-        # Specific MX providers known for parking
+        # Specific MX providers known for parking.
+        # park-mx.above.com lives in TRAP_MX_PATTERNS instead (see above).
         self.PARKED_MX_PATTERNS = [
-            "park-mx.above.com",
             "sedoparking.com", "parkingcrew.net",
             "bodis.com", "fabulous.com",
         ]
@@ -1810,6 +1826,11 @@ class EmailDomainAnalyzer:
         if is_null_mx:
             result["status"] = "Invalid"
             result["reason"] = "Null MX (RFC 7505) - domain explicitly rejects all mail"
+        elif is_trap:
+            # Checked before parking: a trap MX on a domain that also looks
+            # parked (parking NS, parking MX) is still a trap.
+            result["status"] = "Trap"
+            result["reason"] = "MX matches known spam trap infrastructure"
         elif is_parked_infra:
              result["status"] = "Parked"
              result["reason"] = parked_reason
@@ -1820,9 +1841,6 @@ class EmailDomainAnalyzer:
             else:
                 result["status"] = "Invalid"
                 result["reason"] = "No MX or A records - domain likely inactive"
-        elif is_trap:
-            result["status"] = "Trap"
-            result["reason"] = "MX matches known spam trap infrastructure"
         elif is_disposable:
             result["status"] = "Disposable"
             if disposable_ips:
