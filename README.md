@@ -78,7 +78,10 @@ python3 MXray.py subscribers.csv csv --whois
 | `--catch-all` | Enable low-volume SMTP catch-all probing against MX hosts |
 | `--dns-only` | Skip website checks and only use DNS plus optional SMTP probing |
 | `--whois` | Enable WHOIS / registry-age enrichment for organizational domains |
+| `--no-history` | Disable reading and writing local domain run history |
 | `--column NAME` | Analyze the named CSV column instead of auto-detecting it |
+| `--dns-qps N` | Max DNS queries per second, retries included (default `100`, `0` = unlimited) |
+| `--dns-concurrency N` | Max concurrent DNS queries (default `50`) |
 
 ### Input Formats
 
@@ -260,7 +263,7 @@ Each run also writes:
 - `*_review_queue_*.csv` — Domains that are high risk, critical, overridden, or cluster-flagged
 - `*_cluster_summary_*.csv` — MX-family cluster rollup
 - `*_cohort_summary_*.json` — Run-level anomaly summary
-- `mxray_history.jsonl` — Local append-only history file created on first run and used for change detection in future runs
+- `mxray_history.sqlite` — Local SQLite history index (migrated automatically from legacy `mxray_history.jsonl` if present) used for fast per-domain change detection without loading the full history into memory
 
 ## Repo Layout
 

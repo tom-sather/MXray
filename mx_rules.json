@@ -155,7 +155,7 @@
       "risk_tier": "contextual",
       "risk_weight": 4,
       "flags": ["transactional", "cloud"],
-      "patterns": [".amazonses.com", ".inbound-smtp."]
+      "patterns": [".amazonses.com", "inbound-smtp.*.amazonaws.com"]
     },
     {
       "name": "AWS WorkMail",

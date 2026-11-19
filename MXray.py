@@ -4,19 +4,22 @@ import asyncio
 import csv
 import json
 import itertools
+import sqlite3
 import sys
 import re
 import os
 import time
 import logging
-from datetime import datetime
+from contextlib import closing
+from datetime import datetime, timezone
 from typing import List, Dict, Optional, Set, Tuple
-from collections import defaultdict, Counter
+from collections import defaultdict, Counter, OrderedDict
 import uuid
 import warnings
 import socket
 
 import dns.asyncresolver
+import dns.resolver
 import aiohttp
 
 try:
@@ -55,8 +58,11 @@ CONN_TIMEOUT = 5           # HTTP connection & read timeout - super aggressive f
 SMTP_TIMEOUT = 8           # SMTP connect / read timeout
 WHOIS_TIMEOUT = 8          # WHOIS connect / read timeout
 MAX_HTML_SIZE = 128 * 1024 # Stop reading HTML after 128KB to avoid OOM
+MAX_WHOIS_SIZE = 128 * 1024 # Cap port-43 WHOIS responses to protect against tarpits
+MAX_SMTP_LINES = 100       # Cap multi-line SMTP responses to protect against tarpits
 CHECK_WEBSITE = True       # Flip to False for DNS-only runs
 DISPOSAMAIL_RHS_MAX_LABEL_LENGTH = 12  # Provisional "fairly short" .com SLD cutoff
+HTTP_USER_AGENT = "Mozilla/5.0 (compatible; MXray/1.0; +https://github.com/tomsather/NewMXTool)"
 
 PROCESS_ID = str(uuid.uuid4())[:8]
 
@@ -67,34 +73,35 @@ PUBLIC_RESOLVERS = [
     '9.9.9.9', '149.112.112.112'
 ]
 
+# Sentinel distinguishing cached None values from cache misses
+_CACHE_MISSING = object()
+
+# Placeholders that are not real shared MX infrastructure and must never form clusters
+NON_CLUSTER_FAMILIES = {"", "No MX", "Null MX", "Error", "Custom"}
+
 # --------------------------------------------------------
-# Simple in-memory LRU caches
+# Simple in-memory LRU caches (O(1) via OrderedDict)
 # --------------------------------------------------------
 
 class LRUCache:
     def __init__(self, capacity: int = 10000):
-        self.capacity = capacity
-        self.cache: Dict[str, object] = {}
-        self.order: List[str] = []
+        self.capacity = max(1, capacity)
+        self.cache: OrderedDict[str, object] = OrderedDict()
 
-    def get(self, key: str):
+    def get(self, key: str, default=None):
         if key in self.cache:
-            self.order.remove(key)
-            self.order.append(key)
+            self.cache.move_to_end(key)
             return self.cache[key]
-        return None
+        return default
 
     def set(self, key: str, value):
         if key in self.cache:
             self.cache[key] = value
-            self.order.remove(key)
-            self.order.append(key)
+            self.cache.move_to_end(key)
             return
         if len(self.cache) >= self.capacity:
-            oldest = self.order.pop(0)
-            del self.cache[oldest]
+            self.cache.popitem(last=False)
         self.cache[key] = value
-        self.order.append(key)
 
 
 DNS_CACHE = LRUCache(100000)
@@ -171,37 +178,43 @@ class RateLimiter:
 # --------------------------------------------------------
 
 class EmailDomainAnalyzer:
+    _DOMAIN_RE = re.compile(
+        r'^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?'
+        r'(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*'
+        r'\.(?:[a-z]{2,}|xn--[a-z0-9-]{2,})$'
+    )
+    _ENGAGEMENT_YM_RE = re.compile(r'^(\d+)\s*years?\s*,\s*(\d+)\s*months?$', re.IGNORECASE)
+    _ENGAGEMENT_Y_RE = re.compile(r'^(\d+)\s*years?$', re.IGNORECASE)
+    _ENGAGEMENT_M_RE = re.compile(r'^(\d+)\s*months?$', re.IGNORECASE)
+    _CCTLD_SLDS = {
+        'com', 'co', 'org', 'net', 'edu', 'gov', 'ac', 'mil', 'sch', 'or',
+        'sld', 'gob', 'gub', 'go', 'ne', 'pe', 'res',
+    }
+
     def __init__(self, enable_catch_all: bool = False, check_website: bool = CHECK_WEBSITE, enable_whois: bool = False,
-                 dns_concurrency: int = DNS_CONCURRENCY, dns_qps: float = DNS_QPS):
+                 dns_concurrency: int = DNS_CONCURRENCY, dns_qps: float = DNS_QPS, enable_history: bool = True):
         self.dns_semaphore = asyncio.Semaphore(max(1, dns_concurrency))
         self.dns_rate_limiter = RateLimiter(dns_qps)
         self.http_semaphore = asyncio.Semaphore(HTTP_CONCURRENCY)
         self.smtp_semaphore = asyncio.Semaphore(SMTP_CONCURRENCY)
         self.whois_semaphore = asyncio.Semaphore(WHOIS_CONCURRENCY)
-        
+
         self.session: Optional[aiohttp.ClientSession] = None
         self.resolver = None
         self.enable_catch_all = enable_catch_all
         self.check_website_enabled = check_website
         self.enable_whois = enable_whois
+        self.enable_history = enable_history
         self.smtp_helo_name = socket.getfqdn() or "localhost"
         self.smtp_probe_from = "probe@example.com"
-        
+
         self.logger = logging.getLogger(__name__)
-        self.failed_website_cache = LRUCache(5000)
         self.rules = self.load_rules()
-        self.allowlisted_domains = self.load_simple_domain_file("domain_allowlist.csv")
-        suppression_domains = self.load_simple_domain_file("domain_suppressions.csv")
-        known_bad_domains = self.load_simple_domain_file("domain_known_bad.csv")
-        self.known_bad_domains = suppression_domains | known_bad_domains
-        self.history_path = os.path.join(os.path.dirname(__file__), "mxray_history.jsonl")
-        self.history_cache = self.load_history_index()
+        self._tld_whois_servers: Dict[str, str] = {}
 
         # Disposable / throwaway email MX patterns
         # Consolidated from spamtrap_rules.json, swissarmydomain.py v1, and manual research
         self.DISPOSABLE_MX_PATTERNS = [
-            # Erinn spam trap network
-            "erinn.biz", "erinn-email.org",
             # Classic disposable providers
             "mailinator.com", "mail.mailinator.com", "mail2.mailinator.com",
             "10minutemail.com", "prd-smtp.10minutemail.com",
@@ -210,6 +223,7 @@ class EmailDomainAnalyzer:
             "getnada.com", "temp-mail.org", "emailondeck.com",
             "throwawaymail.com", "sharklasers.com", "grr.la",
             "mailcatch.com", "tempail.com", "tempm.com", "moakt.com",
+            "discard.email", "burnserver.com",
             # Fake email generators
             "email-fake.com", "emailfake.com", "generator.email",
             # One-time / temp mail services
@@ -230,7 +244,8 @@ class EmailDomainAnalyzer:
         # Known trap / suspicious MX infrastructure
         # These are specific MX hostnames seen on spam trap and honeypot domains
         self.TRAP_MX_PATTERNS = [
-            # Erinn recv hosts
+            # Erinn spam trap network (covers recv*.erinn.biz as well as bare domains)
+            "erinn.biz", "erinn-email.org",
             "recv1.erinn.biz", "recv2.erinn.biz", "recv3.erinn.biz",
             "recv4.erinn.biz", "recv6.erinn.biz", "recv7.erinn.biz",
             "recv8.erinn.biz", "recv100.erinn.biz", "recv101.erinn.biz",
@@ -286,7 +301,7 @@ class EmailDomainAnalyzer:
                 "inquire about this domain", "this domain is registered", "lb_check"
             ]
         ]
-        
+
         self.medical_regexes = [
             re.compile(r'\b' + re.escape(k) + r'\b') for k in [
                 "hospital", "healthcare", "health care", "behavioral health",
@@ -294,7 +309,7 @@ class EmailDomainAnalyzer:
                 "psychiatric", "mental health", "pediatrics", "surgery"
             ]
         ]
-        
+
         self.spam_regexes = [
             re.compile(r'\b' + re.escape(k) + r'\b') for k in [
                 "betting sites", "online casino", "slot machines", "sports betting",
@@ -425,11 +440,31 @@ class EmailDomainAnalyzer:
             }
         )
 
-        # Index by TLD for fast lookup
+        # Deterministic indexes for typo lookup: same-TLD first, then cross-TLD
+        # (preferring .com over regional ccTLDs so outlook.con -> outlook.com).
+        sorted_canonical = sorted(
+            self.CANONICAL_CONSUMER_DOMAINS,
+            key=lambda d: (0 if d.endswith(".com") else 1, d),
+        )
         self._canonical_by_tld: Dict[str, List[str]] = {}
-        for d in self.CANONICAL_CONSUMER_DOMAINS:
+        self._canonical_by_len: Dict[int, List[str]] = {}
+        for d in sorted_canonical:
             tld = d.rsplit(".", 1)[-1]
             self._canonical_by_tld.setdefault(tld, []).append(d)
+            self._canonical_by_len.setdefault(len(d), []).append(d)
+
+        # Load local override files after CANONICAL_CONSUMER_DOMAINS is built.
+        # Protect real MAGY consumer domains from accidental presence in bulk
+        # suppression exports (domain_known_bad.csv remains explicit/curated).
+        self.allowlisted_domains = self.load_simple_domain_file("domain_allowlist.csv")
+        raw_suppression_domains = self.load_simple_domain_file("domain_suppressions.csv")
+        self.suppression_domains = raw_suppression_domains - self.CANONICAL_CONSUMER_DOMAINS
+        self.known_bad_only_domains = self.load_simple_domain_file("domain_known_bad.csv")
+        self.known_bad_domains = self.suppression_domains | self.known_bad_only_domains
+
+        self.history_path = os.path.join(os.path.dirname(__file__), "mxray_history.jsonl")
+        self.history_db_path = os.path.join(os.path.dirname(__file__), "mxray_history.sqlite")
+        self.history_cache = self.load_history_index() if self.enable_history else {}
 
         self.cache_hits = 0
         self.cache_misses = 0
@@ -453,7 +488,7 @@ class EmailDomainAnalyzer:
         path = os.path.join(os.path.dirname(__file__), filename)
         domains: Set[str] = set()
         try:
-            with open(path, "r", encoding="utf-8", errors="replace") as f:
+            with open(path, "r", encoding="utf-8-sig", errors="replace") as f:
                 for raw in f:
                     line = raw.strip().lower()
                     if not line or line.startswith("#"):
@@ -468,8 +503,26 @@ class EmailDomainAnalyzer:
             self.logger.warning(f"Failed loading {filename}: {e}")
         return domains
 
-    def load_history_index(self) -> Dict[str, dict]:
-        history: Dict[str, dict] = {}
+    def _init_history_db(self, conn: sqlite3.Connection) -> None:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS domain_history (
+                domain TEXT PRIMARY KEY,
+                timestamp TEXT,
+                status TEXT,
+                risk_score INTEGER,
+                risk_level TEXT,
+                mx_family TEXT,
+                mx_provider TEXT
+            )
+            """
+        )
+
+    def _migrate_jsonl_to_sqlite(self) -> bool:
+        """One-time migration of legacy append-only JSONL history into SQLite."""
+        if not os.path.exists(self.history_path):
+            return False
+        latest: Dict[str, tuple] = {}
         try:
             with open(self.history_path, "r", encoding="utf-8", errors="replace") as f:
                 for raw in f:
@@ -481,26 +534,119 @@ class EmailDomainAnalyzer:
                     except json.JSONDecodeError:
                         continue
                     domain = str(record.get("domain", "")).lower()
-                    if domain:
-                        history[domain] = record
-        except FileNotFoundError:
-            return {}
+                    if not domain:
+                        continue
+                    latest[domain] = (
+                        domain,
+                        record.get("timestamp", ""),
+                        record.get("status", ""),
+                        record.get("risk_score"),
+                        record.get("risk_level", ""),
+                        record.get("mx_family", ""),
+                        record.get("mx_provider", ""),
+                    )
         except Exception as e:
-            self.logger.warning(f"Failed loading history index: {e}")
-        return history
+            self.logger.warning(f"Failed reading legacy history file for migration: {e}")
+            return False
+
+        try:
+            with closing(sqlite3.connect(self.history_db_path)) as conn:
+                self._init_history_db(conn)
+                if latest:
+                    conn.executemany(
+                        """
+                        INSERT OR REPLACE INTO domain_history
+                        (domain, timestamp, status, risk_score, risk_level, mx_family, mx_provider)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        latest.values(),
+                    )
+                conn.commit()
+            return True
+        except Exception as e:
+            self.logger.warning(f"Failed creating SQLite history DB: {e}")
+            return False
+
+    def load_history_index(self) -> Dict[str, dict]:
+        # When SQLite history is available (or migrated from JSONL), avoid loading
+        # hundreds of thousands of rows into memory at init; preload_history_for_domains
+        # fetches only the domains in the current run.
+        if os.path.exists(self.history_db_path):
+            return {}
+        if os.path.exists(self.history_path):
+            if self._migrate_jsonl_to_sqlite():
+                return {}
+            # Fallback if SQLite DB could not be created (e.g. read-only directory)
+            history: Dict[str, dict] = {}
+            try:
+                with open(self.history_path, "r", encoding="utf-8", errors="replace") as f:
+                    for raw in f:
+                        raw = raw.strip()
+                        if not raw:
+                            continue
+                        try:
+                            record = json.loads(raw)
+                        except json.JSONDecodeError:
+                            continue
+                        domain = str(record.get("domain", "")).lower()
+                        if domain:
+                            history[domain] = record
+            except Exception as e:
+                self.logger.warning(f"Failed loading history index: {e}")
+            return history
+        return {}
+
+    def preload_history_for_domains(self, domains: Set[str]) -> None:
+        if not self.enable_history or not domains:
+            return
+        missing = sorted({d.lower() for d in domains if d and d.lower() not in self.history_cache})
+        if not missing or not os.path.exists(self.history_db_path):
+            return
+        try:
+            with closing(sqlite3.connect(self.history_db_path)) as conn:
+                self._init_history_db(conn)
+                batch_size = 500
+                for start in range(0, len(missing), batch_size):
+                    batch = missing[start:start + batch_size]
+                    placeholders = ",".join("?" for _ in batch)
+                    cursor = conn.execute(
+                        f"SELECT domain, timestamp, status, risk_score, risk_level, mx_family, mx_provider "
+                        f"FROM domain_history WHERE domain IN ({placeholders})",
+                        batch,
+                    )
+                    for row in cursor:
+                        self.history_cache[row[0]] = {
+                            "domain": row[0],
+                            "timestamp": row[1],
+                            "status": row[2],
+                            "risk_score": row[3],
+                            "risk_level": row[4],
+                            "mx_family": row[5],
+                            "mx_provider": row[6],
+                        }
+        except Exception as e:
+            self.logger.warning(f"Failed querying SQLite history DB: {e}")
+
+    def _create_resolver(self):
+        resolver = dns.asyncresolver.Resolver(configure=False)
+        resolver.nameservers = PUBLIC_RESOLVERS
+        resolver.timeout = QUERY_TIMEOUT
+        resolver.lifetime = QUERY_TIMEOUT
+        return resolver
 
     async def setup(self):
         if self.session is None:
             # Connection pooling for high concurrency
             connector = aiohttp.TCPConnector(limit=HTTP_CONCURRENCY, ttl_dns_cache=300, ssl=False)
             timeout = aiohttp.ClientTimeout(total=CONN_TIMEOUT, connect=CONN_TIMEOUT)
-            self.session = aiohttp.ClientSession(connector=connector, timeout=timeout)
-            
+            self.session = aiohttp.ClientSession(
+                connector=connector,
+                timeout=timeout,
+                headers={"User-Agent": HTTP_USER_AGENT},
+            )
+
         if self.resolver is None:
-            self.resolver = dns.asyncresolver.Resolver(configure=False)
-            self.resolver.nameservers = PUBLIC_RESOLVERS
-            self.resolver.timeout = QUERY_TIMEOUT
-            self.resolver.lifetime = QUERY_TIMEOUT
+            self.resolver = self._create_resolver()
 
         # DNS self-test
         mx = await self.check_mx("gmail.com")
@@ -520,11 +666,32 @@ class EmailDomainAnalyzer:
     # ----------------- I/O helpers -----------------
 
     def extract_domain(self, entry: str) -> Optional[str]:
+        if not isinstance(entry, str):
+            return None
         entry = entry.strip()
-        if '@' in entry and not entry.startswith('@'):
-            return entry.split('@')[-1].lower()
-        if re.match(r'^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$', entry):
-            return entry.lower()
+        if not entry:
+            return None
+
+        # Handle "Display Name <user@domain.com>" style entries
+        if "<" in entry and ">" in entry:
+            m = re.search(r"<([^<>]+)>", entry)
+            if m:
+                entry = m.group(1).strip()
+
+        if "@" in entry:
+            if entry.count("@") != 1:
+                return None
+            local, domain = entry.split("@", 1)
+            if not local or any(ch.isspace() for ch in local):
+                return None
+        else:
+            domain = entry
+
+        domain = domain.strip().rstrip(".").lower()
+        if not domain or len(domain) > 253:
+            return None
+        if self._DOMAIN_RE.fullmatch(domain):
+            return domain
         return None
 
     def generate_output_filename(self, input_file: str) -> str:
@@ -532,9 +699,20 @@ class EmailDomainAnalyzer:
         ts = datetime.now().strftime('%Y%m%d_%H%M%S')
         return f"{base}_analysis_{ts}_{PROCESS_ID}.csv"
 
-    def detect_email_column(self, header: List[str], peek_row: Optional[list]) -> Tuple[int, str]:
+    def detect_email_column(
+        self,
+        header: List[str],
+        peek_row: Optional[list],
+        sample_rows: Optional[List[list]] = None,
+    ) -> Tuple[int, str]:
         if not header:
             return 0, ""
+
+        rows: List[list] = []
+        if sample_rows:
+            rows = [r for r in sample_rows if r]
+        elif peek_row is not None:
+            rows = [peek_row]
 
         normalized = [str(col).lower().strip() for col in header]
 
@@ -546,13 +724,25 @@ class EmailDomainAnalyzer:
         ]
         for candidate in exact_candidates:
             if candidate in normalized:
-                return normalized.index(candidate), header[normalized.index(candidate)]
+                idx = normalized.index(candidate)
+                return idx, header[idx]
 
-        def sample_matches(index: int) -> bool:
-            if peek_row is None or index >= len(peek_row):
+        def sample_matches(index: int, require_nonempty: bool = False) -> bool:
+            if not rows:
                 return True
-            value = str(peek_row[index]).strip()
-            return not value or self.extract_domain(value) is not None
+            saw_nonempty = False
+            for r in rows:
+                if index >= len(r):
+                    continue
+                value = str(r[index]).strip()
+                if not value:
+                    continue
+                saw_nonempty = True
+                if self.extract_domain(value) is not None:
+                    return True
+                # First populated value in this column isn't a valid email/domain
+                return False
+            return not require_nonempty
 
         # "recipient" is sometimes a display name or internal identifier, so
         # only trust it when the first populated value looks usable.
@@ -589,10 +779,10 @@ class EmailDomainAnalyzer:
                 if token in col:
                     score += weight
 
-            # A fuzzy header match is only useful when the sampled value is
-            # actually an email address or domain. This prevents metadata such
+            # A fuzzy header match is only useful when a populated sampled value
+            # is actually an email address or domain. This prevents metadata such
             # as recipient_count or recipient_status from winning by name alone.
-            if not sample_matches(i):
+            if not sample_matches(i, require_nonempty=bool(rows)):
                 continue
 
             if score > best_score:
@@ -601,25 +791,24 @@ class EmailDomainAnalyzer:
         if best_index >= 0 and best_score > 0:
             return best_index, header[best_index]
 
-        if peek_row:
+        if rows:
             # Prefer address-like values whose headers do not identify them as
             # sender metadata, even when those columns appear later in the row.
-            for i, val in enumerate(peek_row):
-                col = normalized[i] if i < len(normalized) else ""
-                if any(token in col for token in excluded_contains):
-                    continue
-                if self.extract_domain(str(val)):
-                    return i, header[i] if i < len(header) else ""
-            for i, val in enumerate(peek_row):
-                if self.extract_domain(str(val)):
-                    return i, header[i] if i < len(header) else ""
+            max_cols = max(len(header), *(len(r) for r in rows))
+            for allow_excluded in (False, True):
+                for i in range(max_cols):
+                    col = normalized[i] if i < len(normalized) else ""
+                    if not allow_excluded and any(token in col for token in excluded_contains):
+                        continue
+                    for r in rows:
+                        if i < len(r) and self.extract_domain(str(r[i])):
+                            return i, header[i] if i < len(header) else ""
 
         return 0, header[0]
 
     # ----------------- DNS: MX / A / TXT (SPF/DMARC) / NS -----------------
 
     async def _resolve_with_retry(self, domain: str, qtype: str, max_retries: int = 2):
-        import dns.resolver
         for attempt in range(max_retries + 1):
             try:
                 if attempt > 0:
@@ -628,14 +817,14 @@ class EmailDomainAnalyzer:
                 return await self.resolver.resolve(domain, qtype)
             except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer, dns.resolver.NoNameservers):
                 raise
-            except Exception as e:
+            except Exception:
                 if attempt == max_retries:
                     raise
 
     async def check_mx(self, domain: str) -> List[str]:
         key = f"mx:{domain}"
-        cached = DNS_CACHE.get(key)
-        if cached is not None:
+        cached = DNS_CACHE.get(key, _CACHE_MISSING)
+        if cached is not _CACHE_MISSING:
             self.cache_hits += 1
             return cached
 
@@ -643,11 +832,25 @@ class EmailDomainAnalyzer:
         async with self.dns_semaphore:
             try:
                 ans = await self._resolve_with_retry(domain, 'MX')
-                raw = sorted(str(r.exchange).rstrip('.') for r in ans)
+                # Preserve RFC 5321 MX preference order (lowest preference first),
+                # breaking ties deterministically by hostname.
+                ordered = sorted(
+                    ((int(getattr(r, "preference", 0)), str(r.exchange).rstrip('.')) for r in ans),
+                    key=lambda item: (item[0], item[1].lower()),
+                )
+                raw = [host for _, host in ordered]
                 # Filter out null MX records (RFC 7505): "MX 0 ." means
                 # "this domain does not accept mail". dnspython returns
                 # the exchange as "" or "." after stripping.
-                records = [r for r in raw if r and r != '.']
+                seen_hosts: Set[str] = set()
+                records: List[str] = []
+                for host in raw:
+                    if not host or host == '.':
+                        continue
+                    host_lower = host.lower()
+                    if host_lower not in seen_hosts:
+                        seen_hosts.add(host_lower)
+                        records.append(host)
                 # If the ONLY record was a null MX, flag it explicitly
                 if not records and raw:
                     records = ["NULL-MX"]
@@ -662,8 +865,8 @@ class EmailDomainAnalyzer:
 
     async def check_a(self, domain: str) -> List[str]:
         key = f"a:{domain}"
-        cached = DNS_CACHE.get(key)
-        if cached is not None:
+        cached = DNS_CACHE.get(key, _CACHE_MISSING)
+        if cached is not _CACHE_MISSING:
             self.cache_hits += 1
             return cached
 
@@ -682,8 +885,8 @@ class EmailDomainAnalyzer:
 
     async def check_ns(self, domain: str) -> List[str]:
         key = f"ns:{domain}"
-        cached = DNS_CACHE.get(key)
-        if cached is not None:
+        cached = DNS_CACHE.get(key, _CACHE_MISSING)
+        if cached is not _CACHE_MISSING:
             self.cache_hits += 1
             return cached
 
@@ -702,8 +905,8 @@ class EmailDomainAnalyzer:
 
     async def check_txt(self, domain: str, record_type: str) -> Optional[str]:
         key = f"txt:{record_type}:{domain}"
-        cached = DNS_CACHE.get(key)
-        if cached is not None:
+        cached = DNS_CACHE.get(key, _CACHE_MISSING)
+        if cached is not _CACHE_MISSING:
             self.cache_hits += 1
             return cached
 
@@ -712,11 +915,15 @@ class EmailDomainAnalyzer:
             try:
                 ans = await self._resolve_with_retry(domain, 'TXT')
                 for r in ans:
-                    txt = ''.join(s.decode("utf-8") if isinstance(s, bytes) else str(s) for s in r.strings)
-                    if record_type == "spf" and "v=spf1" in txt:
+                    txt = ''.join(
+                        s.decode("utf-8", errors="replace") if isinstance(s, bytes) else str(s)
+                        for s in r.strings
+                    )
+                    txt_lower = txt.strip().lower()
+                    if record_type == "spf" and (txt_lower == "v=spf1" or txt_lower.startswith("v=spf1 ")):
                         DNS_CACHE.set(key, txt)
                         return txt
-                    if record_type == "dmarc" and "v=DMARC1" in txt:
+                    if record_type == "dmarc" and txt_lower.startswith("v=dmarc1"):
                         DNS_CACHE.set(key, txt)
                         return txt
             except Exception as e:
@@ -725,21 +932,14 @@ class EmailDomainAnalyzer:
 
         DNS_CACHE.set(key, None)
         return None
-        
+
     def get_organizational_domain(self, domain: str) -> str:
-        parts = domain.split('.')
+        cleaned = domain.lower().strip(".")
+        parts = cleaned.split(".")
         if len(parts) <= 2:
-            return domain
-            
-        # Common second-level domains for ccTLDs
-        slds = {
-            'com', 'co', 'org', 'net', 'edu', 'gov', 'ac', 'mil', 'sch', 'or', 
-            'sld', 'gob', 'gub', 'go', 'ne', 'pe', 'res'
-        }
-        
-        if len(parts) >= 3 and parts[-2] in slds and len(parts[-1]) == 2:
+            return cleaned
+        if len(parts) >= 3 and parts[-2] in self._CCTLD_SLDS and len(parts[-1]) == 2:
             return f"{parts[-3]}.{parts[-2]}.{parts[-1]}"
-        
         return f"{parts[-2]}.{parts[-1]}"
 
     async def get_dmarc(self, domain: str) -> Optional[str]:
@@ -747,20 +947,33 @@ class EmailDomainAnalyzer:
         dmarc_record = await self.check_txt(f"_dmarc.{domain}", 'dmarc')
         if dmarc_record:
             return dmarc_record
-            
+
         org_domain = self.get_organizational_domain(domain)
         if org_domain and org_domain != domain:
             return await self.check_txt(f"_dmarc.{org_domain}", 'dmarc')
         return None
 
-
     def _registered_domainish(self, hostname: str) -> str:
-        parts = hostname.lower().strip(".").split(".")
-        if len(parts) <= 2:
-            return hostname.lower().strip(".")
-        if len(parts[-1]) == 2 and parts[-2] in {"co", "com", "org", "net", "gov", "ac"} and len(parts) >= 3:
-            return ".".join(parts[-3:])
-        return ".".join(parts[-2:])
+        return self.get_organizational_domain(hostname)
+
+    @staticmethod
+    def _host_matches_pattern(host: str, pattern: str) -> bool:
+        """Match a DNS hostname against a domain/host pattern on label boundaries.
+
+        Supports leading-dot or bare patterns (matching the host itself or any
+        subdomain) and single-label '*' wildcards (e.g. inbound-smtp.*.amazonaws.com).
+        """
+        host_clean = str(host).lower().strip().rstrip(".")
+        pat_clean = str(pattern).lower().strip()
+        if not host_clean or not pat_clean:
+            return False
+        if "*" in pat_clean:
+            pat_regex = "^" + re.escape(pat_clean.lstrip(".")).replace(r"\*", "[^.]+") + "$"
+            return bool(re.match(pat_regex, host_clean))
+        bare = pat_clean.lstrip(".")
+        if not bare:
+            return False
+        return host_clean == bare or host_clean.endswith("." + bare)
 
     def analyze_mx_infrastructure(self, mx_records: List[str]) -> dict:
         if not mx_records:
@@ -773,21 +986,32 @@ class EmailDomainAnalyzer:
                 "mx_rule_weight": 0
             }
 
-        matched_rule = None
-        matched_host = ""
+        category_priority = {
+            "Trap Network": 4,
+            "Disposable": 3,
+            "Parking": 2,
+            "Misconfigured MX": 1,
+        }
         rules = self.rules.get("mx_provider_rules", [])
-        for mx in mx_records:
-            mx_lower = mx.lower()
+        best_match = None  # (priority_tuple, rule, host)
+
+        for mx_idx, mx in enumerate(mx_records):
+            if not mx or mx == "NULL-MX":
+                continue
             for rule in rules:
                 patterns = rule.get("patterns", [])
-                if any(mx_lower.endswith(pat) or pat in mx_lower for pat in patterns):
-                    matched_rule = rule
-                    matched_host = mx
-                    break
-            if matched_rule:
-                break
+                if any(self._host_matches_pattern(mx, pat) for pat in patterns):
+                    cat = rule.get("category", rule.get("name", "Custom"))
+                    weight = int(rule.get("risk_weight", 0))
+                    # Highest risk category/weight wins across multi-MX domains;
+                    # earlier MX preference breaks ties.
+                    rank = (category_priority.get(cat, 0), weight, -mx_idx)
+                    if best_match is None or rank > best_match[0]:
+                        best_match = (rank, rule, mx)
+                    break  # First matching rule per MX preserves rule-order specificity
 
-        if matched_rule:
+        if best_match is not None:
+            _, matched_rule, matched_host = best_match
             flags = list(matched_rule.get("flags", []))
             if matched_host:
                 flags.append(f"matched:{matched_host.lower()}")
@@ -865,84 +1089,85 @@ class EmailDomainAnalyzer:
             "has_dmarc": dmarc_record is not None
         }
 
-
     # ----------------- Website checking (Async String Search) -----------------
 
+    async def _fetch_website_url(self, url: str) -> dict:
+        async with self.session.get(url, allow_redirects=True) as resp:
+            redirect_url = str(resp.url) if resp.history else ""
+
+            if resp.status >= 400:
+                return {"status": "error", "details": f"HTTP {resp.status}", "redirect_url": redirect_url}
+
+            # Read streaming payload to avoid loading 100MB videos into memory
+            content_bytes = bytearray()
+            async for chunk in resp.content.iter_chunked(1024 * 64):
+                content_bytes.extend(chunk)
+                if len(content_bytes) > MAX_HTML_SIZE:
+                    break  # We have enough text to find a parking phrase
+
+            text = content_bytes.decode('utf-8', errors='ignore').lower()
+
+            if any(regex.search(text) for regex in self.parking_regexes):
+                return {"status": "parked", "details": "Domain appears parked/for sale via HTTP", "redirect_url": redirect_url}
+
+            if any(regex.search(text) for regex in self.spam_regexes):
+                # If it has gambling spam but also medical terms, it's likely a hacked hospital/clinic
+                if any(regex.search(text) for regex in self.medical_regexes):
+                    return {"status": "spam", "details": "Hacked/Compromised Medical Website (SEO Spam detected)", "redirect_url": redirect_url}
+                return {"status": "spam", "details": "Website appears to be SEO spam / gambling", "redirect_url": redirect_url}
+
+            return {"status": "live", "details": f"HTTP {resp.status}", "redirect_url": redirect_url}
+
     async def check_website(self, domain: str) -> dict:
-        cached = WEBSITE_CACHE.get(domain)
-        if cached:
+        cached = WEBSITE_CACHE.get(domain, _CACHE_MISSING)
+        if cached is not _CACHE_MISSING:
             self.cache_hits += 1
             return cached
 
-        failed = self.failed_website_cache.get(domain)
-        if failed:
-            return failed
-
         self.cache_misses += 1
         async with self.http_semaphore:
-            try:
-                async with self.session.get(f"http://{domain}", allow_redirects=True) as resp:
-                    redirect_url = str(resp.url) if resp.history else ""
-                    
-                    if resp.status >= 400:
-                        result = {"status": "error", "details": f"HTTP {resp.status}", "redirect_url": redirect_url}
-                        self.failed_website_cache.set(domain, result)
-                        WEBSITE_CACHE.set(domain, result)
-                        return result
-                    
-                    # Read streaming payload to avoid loading 100MB videos into memory
-                    content_bytes = bytearray()
-                    async for chunk in resp.content.iter_chunked(1024 * 64):
-                        content_bytes.extend(chunk)
-                        if len(content_bytes) > MAX_HTML_SIZE:
-                            break # We have enough text to find a parking phrase 
+            last_error = None
+            result = None
+            for scheme in ("http", "https"):
+                try:
+                    result = await self._fetch_website_url(f"{scheme}://{domain}")
+                    break
+                except Exception as e:
+                    last_error = e
+                    continue
+            if result is None:
+                result = {"status": "dead", "details": str(last_error), "redirect_url": ""}
 
-                    text = content_bytes.decode('utf-8', errors='ignore').lower()
-                    
-                    if any(regex.search(text) for regex in self.parking_regexes):
-                        result = {"status": "parked", "details": "Domain appears parked/for sale via HTTP", "redirect_url": redirect_url}
-                        self.failed_website_cache.set(domain, result)
-                        WEBSITE_CACHE.set(domain, result)
-                        return result
-                        
-                    if any(regex.search(text) for regex in self.spam_regexes):
-                        # If it has gambling spam but also medical terms, it's likely a hacked hospital/clinic
-                        if any(regex.search(text) for regex in self.medical_regexes):
-                            result = {"status": "spam", "details": "Hacked/Compromised Medical Website (SEO Spam detected)", "redirect_url": redirect_url}
-                        else:
-                            result = {"status": "spam", "details": "Website appears to be SEO spam / gambling", "redirect_url": redirect_url}
-                        self.failed_website_cache.set(domain, result)
-                        WEBSITE_CACHE.set(domain, result)
-                        return result
-                    
-                result = {"status": "live", "details": f"HTTP {resp.status}", "redirect_url": redirect_url}
-                WEBSITE_CACHE.set(domain, result)
-                return result
-            except Exception as e:
-                result = {"status": "dead", "details": str(e), "redirect_url": ""}
-                self.failed_website_cache.set(domain, result)
-                WEBSITE_CACHE.set(domain, result)
-                return result
+        WEBSITE_CACHE.set(domain, result)
+        return result
 
     # ----------------- WHOIS Registry Checking (Port 43) -----------------
 
     async def _whois_query(self, server: str, query: str) -> str:
         reader = None
         writer = None
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + WHOIS_TIMEOUT
         try:
             reader, writer = await asyncio.wait_for(
                 asyncio.open_connection(server, 43),
                 timeout=WHOIS_TIMEOUT
             )
             writer.write((query + "\r\n").encode("utf-8", errors="ignore"))
-            await asyncio.wait_for(writer.drain(), timeout=WHOIS_TIMEOUT)
+            remaining = max(0.1, deadline - loop.time())
+            await asyncio.wait_for(writer.drain(), timeout=remaining)
 
             chunks = []
-            while True:
-                chunk = await asyncio.wait_for(reader.read(4096), timeout=WHOIS_TIMEOUT)
+            total_bytes = 0
+            while total_bytes < MAX_WHOIS_SIZE:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    raise asyncio.TimeoutError("WHOIS response exceeded total timeout")
+                chunk = await asyncio.wait_for(reader.read(4096), timeout=remaining)
                 if not chunk:
                     break
                 chunks.append(chunk)
+                total_bytes += len(chunk)
             return b"".join(chunks).decode("utf-8", errors="ignore")
         finally:
             if writer is not None:
@@ -975,16 +1200,23 @@ class EmailDomainAnalyzer:
             if not m:
                 continue
             raw = m.group(1).strip()
-            cleaned = raw.replace("(UTC)", "").replace("Z", "+00:00")
+            cleaned = re.sub(r"\s*\((?:UTC|GMT)\)\s*$", "", raw, flags=re.IGNORECASE)
+            cleaned = re.sub(r"\s+(?:UTC|GMT)\s*$", "", cleaned, flags=re.IGNORECASE).strip()
+            if cleaned.endswith("Z"):
+                cleaned = cleaned[:-1] + "+00:00"
             for fmt in (
                 None,
                 "%Y-%m-%d",
                 "%Y-%m-%d %H:%M:%S",
                 "%Y-%m-%d %H:%M:%S%z",
+                "%Y-%m-%dT%H:%M:%S%z",
                 "%d-%b-%Y",
+                "%d-%b-%Y %H:%M:%S",
                 "%Y.%m.%d",
+                "%Y.%m.%d %H:%M:%S",
                 "%d.%m.%Y %H:%M:%S",
                 "%Y/%m/%d",
+                "%Y/%m/%d %H:%M:%S",
             ):
                 try:
                     dt = datetime.fromisoformat(cleaned) if fmt is None else datetime.strptime(cleaned, fmt)
@@ -994,17 +1226,17 @@ class EmailDomainAnalyzer:
         return None
 
     def _domain_age_result(self, created_at: datetime, details: str) -> dict:
-        now = datetime.utcnow()
+        now = datetime.now(timezone.utc)
         if created_at.tzinfo is not None:
-            created_naive = created_at.astimezone().replace(tzinfo=None)
+            created_utc = created_at.astimezone(timezone.utc)
         else:
-            created_naive = created_at
-        age_days = max((now - created_naive).days, 0)
+            created_utc = created_at.replace(tzinfo=timezone.utc)
+        age_days = max((now - created_utc).days, 0)
         age_years = age_days // 365
         age_months = (age_days % 365) // 30
         return {
             "domain_age": f"{age_years} Years, {age_months} Months",
-            "domain_created_at": created_naive.strftime("%Y-%m-%d"),
+            "domain_created_at": created_utc.strftime("%Y-%m-%d"),
             "domain_age_days": age_days,
             "whois_status": "ok",
             "whois_details": details
@@ -1014,7 +1246,9 @@ class EmailDomainAnalyzer:
     def _parse_rdap_created_at(payload: dict) -> Optional[datetime]:
         for event in payload.get("events", []) or []:
             if str(event.get("eventAction", "")).lower() == "registration":
-                raw = str(event.get("eventDate", "")).replace("Z", "+00:00")
+                raw = str(event.get("eventDate", "")).strip()
+                if raw.endswith("Z"):
+                    raw = raw[:-1] + "+00:00"
                 try:
                     return datetime.fromisoformat(raw)
                 except ValueError:
@@ -1053,8 +1287,8 @@ class EmailDomainAnalyzer:
             }
 
         cache_key = f"whois:{domain}"
-        cached = WHOIS_CACHE.get(cache_key)
-        if cached is not None:
+        cached = WHOIS_CACHE.get(cache_key, _CACHE_MISSING)
+        if cached is not _CACHE_MISSING:
             self.cache_hits += 1
             return cached
 
@@ -1062,8 +1296,13 @@ class EmailDomainAnalyzer:
         async with self.whois_semaphore:
             try:
                 tld = domain.rsplit(".", 1)[-1].lower()
-                iana_resp = await self._whois_query("whois.iana.org", tld)
-                whois_server = self._parse_whois_server(iana_resp)
+                if tld in self._tld_whois_servers:
+                    whois_server = self._tld_whois_servers[tld]
+                else:
+                    iana_resp = await self._whois_query("whois.iana.org", tld)
+                    whois_server = self._parse_whois_server(iana_resp)
+                    self._tld_whois_servers[tld] = whois_server
+
                 if not whois_server:
                     result = {
                         "domain_age": "Unknown",
@@ -1073,7 +1312,9 @@ class EmailDomainAnalyzer:
                         "whois_details": f"No WHOIS server found for .{tld}"
                     }
                 else:
-                    resp = await self._whois_query(whois_server, domain)
+                    # Verisign requires "domain <name>" to avoid host/nameserver disambiguation lists
+                    query = f"domain {domain}" if whois_server.lower() == "whois.verisign-grs.com" else domain
+                    resp = await self._whois_query(whois_server, query)
                     created_at = self._parse_whois_created_at(resp)
                     if created_at is None:
                         result = {
@@ -1108,8 +1349,7 @@ class EmailDomainAnalyzer:
         if not mx_records:
             return False
         for mx in mx_records:
-            ml = mx.lower()
-            if any(pat in ml for pat in self.DISPOSABLE_MX_PATTERNS):
+            if any(self._host_matches_pattern(mx, pat) for pat in self.DISPOSABLE_MX_PATTERNS):
                 return True
         return False
 
@@ -1129,8 +1369,7 @@ class EmailDomainAnalyzer:
         if not mx_records:
             return False
         for mx in mx_records:
-            ml = mx.lower()
-            if any(pat in ml for pat in self.TRAP_MX_PATTERNS):
+            if any(self._host_matches_pattern(mx, pat) for pat in self.TRAP_MX_PATTERNS):
                 return True
         return False
 
@@ -1139,19 +1378,34 @@ class EmailDomainAnalyzer:
 
         Returns (is_possible_typo, canonical_match).
         Uses MAGY 2025 as the reference list of real consumer domains.
+        Checks same-TLD candidates first, then cross-TLD candidates (so TLD typos
+        like gmail.con / gmail.cm / outlook.con are caught too).
         """
-        domain = domain.lower()
+        domain = domain.lower().strip().rstrip(".")
         if domain in self.CANONICAL_CONSUMER_DOMAINS:
             return False, ""
         if domain in self.TYPO_EXEMPT_DOMAINS:
             return False, ""
 
-        # Only compare against domains sharing the same TLD
+        # 1. Prefer same-TLD matches first (e.g. gmai.com -> gmail.com, aol.co.uk typos)
         tld = domain.rsplit(".", 1)[-1] if "." in domain else ""
-        candidates = self._canonical_by_tld.get(tld, [])
-        for candidate in candidates:
+        for candidate in self._canonical_by_tld.get(tld, []):
             if abs(len(candidate) - len(domain)) > 1:
                 continue
+            if _is_one_edit_away(domain, candidate):
+                return True, candidate
+
+        # 2. Check cross-TLD candidates within +-1 length to catch TLD typos
+        #    (e.g. gmail.con, gmail.cm, gmail.cmo, outlook.con, yahoo.con).
+        #    _canonical_by_len is sorted with .com domains first for deterministic matches.
+        dlen = len(domain)
+        cross_candidates: List[str] = []
+        for cand_len in (dlen, dlen + 1, dlen - 1):
+            for candidate in self._canonical_by_len.get(cand_len, []):
+                if candidate.rsplit(".", 1)[-1] != tld:
+                    cross_candidates.append(candidate)
+        cross_candidates.sort(key=lambda d: (0 if d.endswith(".com") else 1, d))
+        for candidate in cross_candidates:
             if _is_one_edit_away(domain, candidate):
                 return True, candidate
 
@@ -1233,14 +1487,34 @@ class EmailDomainAnalyzer:
         local, _ = parts
         return bool(self.FOUR_WORD_LOCAL_REGEX.fullmatch(local))
 
+    @staticmethod
+    def _parse_int_count(value) -> int:
+        if value is None:
+            return 0
+        s = str(value).strip().replace(",", "")
+        if not s:
+            return 0
+        try:
+            return int(float(s))
+        except (ValueError, TypeError):
+            return 0
+
     def parse_engagement_months(self, time_str: str) -> Optional[int]:
-        """Parse 'X Years, Y Months' string into total months. Returns None if unparseable."""
-        if not time_str or time_str.strip() in ('', 'Never Engaged', 'No Engagement'):
+        """Parse 'X Years, Y Months', 'X Years', or 'Y Months' into total months."""
+        if not time_str:
             return None
-        import re as _re
-        m = _re.match(r'(\d+)\s*Years?,\s*(\d+)\s*Months?', time_str.strip())
+        cleaned = time_str.strip()
+        if not cleaned or cleaned.lower() in ('never engaged', 'no engagement'):
+            return None
+        m = self._ENGAGEMENT_YM_RE.match(cleaned)
         if m:
             return int(m.group(1)) * 12 + int(m.group(2))
+        m = self._ENGAGEMENT_Y_RE.match(cleaned)
+        if m:
+            return int(m.group(1)) * 12
+        m = self._ENGAGEMENT_M_RE.match(cleaned)
+        if m:
+            return int(m.group(1))
         return None
 
     def assess_email_flags(self, email: str, row: list, header: list,
@@ -1263,21 +1537,13 @@ class EmailDomainAnalyzer:
         # Engagement-based recycled trap risk
         if engagement_col >= 0 and header:
             time_str = row[engagement_col] if len(row) > engagement_col else ""
-            opens = 0
-            clicks = 0
-            try:
-                opens = int(row[opens_col]) if opens_col >= 0 and len(row) > opens_col else 0
-            except (ValueError, TypeError):
-                pass
-            try:
-                clicks = int(row[clicks_col]) if clicks_col >= 0 and len(row) > clicks_col else 0
-            except (ValueError, TypeError):
-                pass
+            opens = self._parse_int_count(row[opens_col]) if opens_col >= 0 and len(row) > opens_col else 0
+            clicks = self._parse_int_count(row[clicks_col]) if clicks_col >= 0 and len(row) > clicks_col else 0
 
             total_engagement = opens + clicks
             months = self.parse_engagement_months(time_str)
 
-            if time_str.strip() == 'Never Engaged' and total_engagement == 0:
+            if str(time_str).strip().lower() in ('never engaged', 'no engagement') and total_engagement == 0:
                 flags["engagement_risk"] = "Never Engaged"
             elif months is not None and months >= 18 and total_engagement == 0:
                 flags["engagement_risk"] = "Recycled Trap Risk (18+ months, no engagement)"
@@ -1310,12 +1576,15 @@ class EmailDomainAnalyzer:
         elif engagement_risk.startswith("Stale"):
             add(15, "Stale engagement")
 
-        score = min(score, 100)
-        if score >= 85:
+        score = max(0, min(score, 100))
+        thresholds = self.rules.get("risk_band_thresholds", {})
+        high_threshold = int(thresholds.get("high", 60))
+        medium_threshold = int(thresholds.get("medium", 30))
+        if score >= max(high_threshold + 25, 85):
             level = "Critical"
-        elif score >= 60:
+        elif score >= high_threshold:
             level = "High"
-        elif score >= 30:
+        elif score >= medium_threshold:
             level = "Medium"
         else:
             level = "Low"
@@ -1330,31 +1599,29 @@ class EmailDomainAnalyzer:
         # Check MX records for explicit parking
         if mx_records and isinstance(mx_records, list):
             for mx in mx_records:
-                ml = str(mx).lower()
-                if any(pat in ml for pat in self.PARKED_MX_PATTERNS):
+                if any(self._host_matches_pattern(mx, pat) for pat in self.PARKED_MX_PATTERNS):
                     return True, f"Parked MX Server ({mx})"
-                    
+
         # Check NS records for explicit parking
         if ns_records and isinstance(ns_records, list):
             for ns in ns_records:
-                nl = str(ns).lower()
-                if any(pat in nl for pat in self.PARKED_NS_PATTERNS):
+                if any(self._host_matches_pattern(ns, pat) for pat in self.PARKED_NS_PATTERNS):
                     return True, f"Parked Nameserver ({ns})"
-                    
+
         return False, ""
 
     def root_for_website_check(self, domain: str) -> str:
         patterns = {
-            r'^.*\.gmail\.com$': 'google.com',
-            r'^.*\.googlemail\.com$': 'google.com',
-            r'^.*\.google\.com$': 'google.com',
-            r'^.*\.outlook\.com$': 'microsoft.com',
-            r'^.*\.office365\.com$': 'microsoft.com',
-            r'^.*\.hotmail\.com$': 'microsoft.com',
-            r'^.*\.live\.com$': 'microsoft.com',
-            r'^.*\.msn\.com$': 'microsoft.com',
-            r'^.*\.yahoo\.com$': 'yahoo.com',
-            r'^.*\.sbcglobal\.net$': 'yahoo.com',
+            r'^(?:.*\.)?gmail\.com$': 'google.com',
+            r'^(?:.*\.)?googlemail\.com$': 'google.com',
+            r'^(?:.*\.)?google\.com$': 'google.com',
+            r'^(?:.*\.)?outlook\.com$': 'microsoft.com',
+            r'^(?:.*\.)?office365\.com$': 'microsoft.com',
+            r'^(?:.*\.)?hotmail\.com$': 'microsoft.com',
+            r'^(?:.*\.)?live\.com$': 'microsoft.com',
+            r'^(?:.*\.)?msn\.com$': 'microsoft.com',
+            r'^(?:.*\.)?yahoo\.com$': 'yahoo.com',
+            r'^(?:.*\.)?sbcglobal\.net$': 'yahoo.com',
         }
         for pat, root in patterns.items():
             if re.match(pat, domain, re.IGNORECASE):
@@ -1364,7 +1631,7 @@ class EmailDomainAnalyzer:
 
     async def _smtp_read_response(self, reader: asyncio.StreamReader) -> Tuple[int, str]:
         lines = []
-        while True:
+        while len(lines) < MAX_SMTP_LINES:
             line = await asyncio.wait_for(reader.readline(), timeout=SMTP_TIMEOUT)
             if not line:
                 break
@@ -1376,11 +1643,14 @@ class EmailDomainAnalyzer:
         if not lines:
             return 0, ""
 
-        first = lines[0]
-        try:
-            code = int(first[:3])
-        except ValueError:
-            code = 0
+        # RFC 5321: final line carries the status code (fallback to first line)
+        code = 0
+        for candidate in (lines[-1], lines[0]):
+            try:
+                code = int(candidate[:3])
+                break
+            except ValueError:
+                continue
         return code, " | ".join(lines)
 
     async def _smtp_send_command(self, writer: asyncio.StreamWriter, reader: asyncio.StreamReader, command: str) -> Tuple[int, str]:
@@ -1419,12 +1689,17 @@ class EmailDomainAnalyzer:
                         continue
 
                     code, mail_resp = await self._smtp_send_command(writer, reader, f"MAIL FROM:<{self.smtp_probe_from}>")
-                    if code >= 500:
+                    if code < 200 or code >= 400:
                         last_error = f"{mx_host}: MAIL FROM rejected ({code})"
                         continue
 
                     code, rcpt_resp = await self._smtp_send_command(writer, reader, f"RCPT TO:<{probe_recipient}>")
-                    await self._smtp_send_command(writer, reader, "QUIT")
+                    # Best-effort QUIT: servers frequently close immediately after 550,
+                    # which must not discard the RCPT result we already received.
+                    try:
+                        await self._smtp_send_command(writer, reader, "QUIT")
+                    except Exception:
+                        pass
 
                     if 200 <= code < 300:
                         return {
@@ -1520,10 +1795,10 @@ class EmailDomainAnalyzer:
             add(20, f"High-risk MX tier ({mx_provider or mx_family or 'custom'})")
         if mx_category == "Custom":
             add(5, "Unclassified MX provider")
-        if result.get("domain_age") in ("Unknown", "Error"):
-            add(3, "Domain age unavailable")
         age_days = result.get("domain_age_days")
         whois_status = result.get("whois_status", "")
+        if whois_status != "skipped" and result.get("domain_age") in ("Unknown", "Error"):
+            add(3, "Domain age unavailable")
         if isinstance(age_days, int):
             if age_days <= 30:
                 add(35, "Very new domain (<=30 days)")
@@ -1588,7 +1863,12 @@ class EmailDomainAnalyzer:
             return
         if domain in self.known_bad_domains:
             result["override_status"] = "known_bad"
-            result["override_reason"] = "Matched known-bad domain file"
+            if domain in self.known_bad_only_domains:
+                result["override_reason"] = "Matched domain_known_bad.csv"
+            elif domain in self.suppression_domains:
+                result["override_reason"] = "Matched domain_suppressions.csv"
+            else:
+                result["override_reason"] = "Matched known-bad domain file"
             return
         result["override_status"] = ""
         result["override_reason"] = ""
@@ -1615,15 +1895,30 @@ class EmailDomainAnalyzer:
         total_domains = len(domain_results)
         typo_count = sum(1 for r in domain_results.values() if r.get("possible_typo_of"))
         family_groups: Dict[str, List[dict]] = defaultdict(list)
+
         for result in domain_results.values():
-            family = result.get("mx_family") or result.get("mx_provider") or ""
-            if family:
+            result["cluster_size"] = 0
+            result["cluster_risky_domains"] = 0
+            result["cluster_risky_ratio"] = 0.0
+            result["cluster_family"] = ""
+            result["cluster_flag"] = ""
+
+            # Only cluster on real MX infrastructure families; never lump
+            # unrelated "No MX" / "Null MX" / "Error" domains into a fake cluster.
+            family = str(result.get("mx_family") or "").strip()
+            if family and family not in NON_CLUSTER_FAMILIES:
                 family_groups[family].append(result)
 
+        high_threshold = int(self.rules.get("risk_band_thresholds", {}).get("high", 60))
         risky_statuses = {"Trap", "Disposable", "Parked", "Suspicious", "Invalid"}
         risky_cluster_domain_count = 0
         for family, members in family_groups.items():
-            risky_members = [r for r in members if r.get("status") in risky_statuses or int(r.get("risk_score", 0) or 0) >= 60]
+            risky_members = [
+                r for r in members
+                if r.get("status") in risky_statuses
+                or int(r.get("risk_score", 0) or 0) >= high_threshold
+                or r.get("override_status") == "known_bad"
+            ]
             ratio = (len(risky_members) / len(members)) if members else 0.0
             for result in members:
                 result["cluster_size"] = len(members)
@@ -1659,9 +1954,23 @@ class EmailDomainAnalyzer:
         }
 
     def finalize_domain_results(self, domain_results: Dict[str, dict]) -> dict:
+        self.preload_history_for_domains(set(domain_results.keys()))
+
+        # First pass: apply overrides/history and compute base post-override scores
+        # (with cluster/cohort cleared so repeated calls remain idempotent).
         for result in domain_results.values():
             self.apply_domain_overrides(result)
             self.apply_history_context(result)
+            result["cluster_size"] = 0
+            result["cluster_risky_domains"] = 0
+            result["cluster_risky_ratio"] = 0.0
+            result["cluster_flag"] = ""
+            result["cohort_typo_anomaly"] = False
+            result["cohort_risky_cluster_anomaly"] = False
+            base_score, base_level, base_factors = self.score_domain_risk(result)
+            result["risk_score"] = base_score
+            result["risk_level"] = base_level
+            result["risk_factors"] = " | ".join(base_factors)
 
         cohort_summary = self.enrich_cohort_signals(domain_results)
 
@@ -1675,10 +1984,58 @@ class EmailDomainAnalyzer:
         return cohort_summary
 
     def write_history(self, domain_results: Dict[str, dict]) -> None:
-        ts = datetime.now().isoformat()
+        if not self.enable_history or not domain_results:
+            return
+        ts = datetime.now(timezone.utc).isoformat()
+        sorted_results = sorted(domain_results.values(), key=lambda r: str(r.get("domain", "")))
+
+        if not os.path.exists(self.history_db_path) and os.path.exists(self.history_path):
+            self._migrate_jsonl_to_sqlite()
+
+        rows = []
+        for result in sorted_results:
+            domain = str(result.get("domain", "")).lower()
+            if not domain:
+                continue
+            row = (
+                domain,
+                ts,
+                result.get("status", ""),
+                result.get("risk_score"),
+                result.get("risk_level", ""),
+                result.get("mx_family", ""),
+                result.get("mx_provider", ""),
+            )
+            rows.append(row)
+            self.history_cache[domain] = {
+                "domain": domain,
+                "timestamp": ts,
+                "status": result.get("status", ""),
+                "risk_score": result.get("risk_score"),
+                "risk_level": result.get("risk_level", ""),
+                "mx_family": result.get("mx_family", ""),
+                "mx_provider": result.get("mx_provider", ""),
+            }
+
+        try:
+            with closing(sqlite3.connect(self.history_db_path)) as conn:
+                self._init_history_db(conn)
+                conn.executemany(
+                    """
+                    INSERT OR REPLACE INTO domain_history
+                    (domain, timestamp, status, risk_score, risk_level, mx_family, mx_provider)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    rows,
+                )
+                conn.commit()
+            return
+        except Exception as e:
+            self.logger.warning(f"Failed writing SQLite history DB, falling back to JSONL: {e}")
+
         try:
             with open(self.history_path, "a", encoding="utf-8") as f:
-                for result in sorted(domain_results.values(), key=lambda r: r["domain"]):
+                for result in sorted_results:
                     record = {
                         "timestamp": ts,
                         "domain": result.get("domain"),
@@ -1715,8 +2072,8 @@ class EmailDomainAnalyzer:
         ]
         clusters = defaultdict(list)
         for result in domain_results.values():
-            family = result.get("cluster_family") or result.get("mx_family") or ""
-            if family:
+            family = str(result.get("cluster_family") or result.get("mx_family") or "").strip()
+            if family and family not in NON_CLUSTER_FAMILIES:
                 clusters[family].append(result)
 
         with open(cluster_output_csv, "w", newline="", encoding="utf-8") as f:
@@ -1766,14 +2123,25 @@ class EmailDomainAnalyzer:
 
         # Detect null MX (RFC 7505: "MX 0 ." means domain rejects all mail)
         is_null_mx = mx_list == ["NULL-MX"]
+        is_localhost_only_mx = bool(mx_list) and not is_null_mx and all(
+            self._host_matches_pattern(mx, "localhost") for mx in mx_list
+        )
         is_receive_only = (
             has_mx and not is_null_mx
             and self.is_receive_only_policy(dns_result.get("spf_record"), dns_result.get("dmarc_record"))
         )
 
-        is_disposable = self.is_disposable_mx(mx_list) or bool(disposable_ips)
-        is_trap = self.is_trap_mx(mx_list)
+        # Honor both built-in lists and mx_rules.json categories so rules in
+        # mx_rules.json drive classification without requiring Python edits.
+        is_trap = self.is_trap_mx(mx_list) or mx_category == "Trap Network"
+        is_disposable = (
+            self.is_disposable_mx(mx_list)
+            or bool(disposable_ips)
+            or mx_category == "Disposable"
+        )
         is_parked_infra, parked_reason = self.is_parked_infrastructure(mx_list, ns_list)
+        if not is_parked_infra and mx_category == "Parking":
+            is_parked_infra, parked_reason = True, f"Parked MX Server ({mx_provider})"
         is_possible_typo, typo_match = self.detect_typo_domain(domain)
 
         result = {
@@ -1826,14 +2194,17 @@ class EmailDomainAnalyzer:
         if is_null_mx:
             result["status"] = "Invalid"
             result["reason"] = "Null MX (RFC 7505) - domain explicitly rejects all mail"
+        elif is_localhost_only_mx:
+            result["status"] = "Invalid"
+            result["reason"] = "Misconfigured MX (localhost) - cannot accept external mail"
         elif is_trap:
             # Checked before parking: a trap MX on a domain that also looks
             # parked (parking NS, parking MX) is still a trap.
             result["status"] = "Trap"
             result["reason"] = "MX matches known spam trap infrastructure"
         elif is_parked_infra:
-             result["status"] = "Parked"
-             result["reason"] = parked_reason
+            result["status"] = "Parked"
+            result["reason"] = parked_reason
         elif not has_mx and not has_a:
             if has_spf or has_dmarc:
                 result["status"] = "Suspicious"
@@ -1876,7 +2247,7 @@ class EmailDomainAnalyzer:
 
     async def process_domain_pipeline(self, domain: str) -> dict:
         """Process a single domain's full pipeline (DNS then HTTP if needed)"""
-        
+
         # 1. DNS & WHOIS Phase
         try:
             dns_res, whois_result = await asyncio.gather(
@@ -1902,38 +2273,41 @@ class EmailDomainAnalyzer:
         # Catch parking infrastructure early to avoid HTTP overhead
         mx_raw = dns_res.get("mx_records")
         ns_raw = dns_res.get("ns_records")
-        
+
         mx_list = list(mx_raw) if isinstance(mx_raw, list) else []
         ns_list = list(ns_raw) if isinstance(ns_raw, list) else []
 
+        is_null_mx = mx_list == ["NULL-MX"]
         is_parked_infra, _ = self.is_parked_infrastructure(mx_list, ns_list)
-        
+
         # 2. HTTP Phase
-        has_dns = dns_res.get("has_mx") or dns_res.get("has_a")
-        web_res = {"status": "unknown", "details": "Check skipped"}
+        has_deliverable_dns = (dns_res.get("has_mx") and not is_null_mx) or dns_res.get("has_a")
+        web_res = {"status": "skipped", "details": "Website check disabled"} if not self.check_website_enabled else {"status": "unknown", "details": "Check skipped"}
         catch_all_res = {"status": "skipped", "details": "Catch-all probe not applicable"}
 
         is_trusted_tld = any(domain.endswith(tld) for tld in ['.edu', '.gov', '.mil', '.int'])
 
-        if self.check_website_enabled and has_dns and not is_parked_infra and not is_trusted_tld:
-            root = self.get_organizational_domain(domain)
+        if not self.check_website_enabled:
+            web_res = {"status": "skipped", "details": "Website check disabled"}
+        elif is_trusted_tld:
+            web_res = {"status": "live", "details": "Skipped - Trusted TLD"}
+        elif is_parked_infra:
+            web_res = {"status": "parked", "details": "Skipped - Identified as parking via DNS infrastructure"}
+        elif not has_deliverable_dns:
+            web_res = {"status": "dead", "details": "Skipped - No DNS records"}
+        else:
+            root = self.root_for_website_check(domain)
             try:
                 web_res = await self.check_website(root)
             except Exception as e:
-                 web_res = {"status": "error", "details": f"Check failed: {e}"}
-        elif is_trusted_tld:
-             web_res = {"status": "live", "details": "Skipped - Trusted TLD"}
-        elif is_parked_infra:
-             web_res = {"status": "parked", "details": "Skipped - Identified as parking via DNS infrastructure"}
-        elif not has_dns:
-             web_res = {"status": "dead", "details": "Skipped - No DNS records"}
+                web_res = {"status": "error", "details": f"Check failed: {e}"}
 
-        if self.enable_catch_all and dns_res.get("has_mx") and not is_parked_infra:
+        if self.enable_catch_all and dns_res.get("has_mx") and not is_null_mx and not is_parked_infra:
             try:
                 catch_all_res = await self.probe_catch_all(domain, mx_list)
             except Exception as e:
                 catch_all_res = {"status": "inconclusive", "details": f"Probe failed: {e}"}
-        elif self.enable_catch_all and not dns_res.get("has_mx"):
+        elif self.enable_catch_all and (not dns_res.get("has_mx") or is_null_mx):
             catch_all_res = {"status": "skipped", "details": "Catch-all probe requires MX records"}
 
         # 3. Finalize
@@ -1946,14 +2320,41 @@ class EmailDomainAnalyzer:
         result["risk_factors"] = " | ".join(risk_factors)
         return result
 
+    @staticmethod
+    def _derive_output_paths(output_csv: str) -> Dict[str, str]:
+        """Derive per-artifact output paths by editing only the filename (never parent directories)."""
+        parent_dir, filename = os.path.split(output_csv)
+        stem, ext = os.path.splitext(filename)
+        ext = ext or ".csv"
+
+        def make_path(tag: str, target_ext: str = ext) -> str:
+            if "_analysis_" in stem:
+                prefix, suffix = stem.rsplit("_analysis_", 1)
+                new_name = f"{prefix}_{tag}_{suffix}{target_ext}"
+            else:
+                new_name = f"{stem}_{tag}{target_ext}"
+            return os.path.join(parent_dir, new_name) if parent_dir else new_name
+
+        return {
+            "domain": make_path("domain_analysis"),
+            "email": make_path("email_analysis"),
+            "review": make_path("review_queue"),
+            "cluster": make_path("cluster_summary"),
+            "cohort": make_path("cohort_summary", ".json"),
+        }
+
     async def process_entries_async(self, input_file: str, file_type: str, email_column: int, output_csv: str, chunk_size: int = 50000, skip_rows: int = 0, email_column_name: str = ""):
+        if not os.path.exists(input_file):
+            raise FileNotFoundError(f"Input file '{input_file}' not found.")
+
         await self.setup()
 
-        domain_output_csv = output_csv.replace('_analysis_', '_domain_analysis_')
-        email_output_csv = output_csv.replace('_analysis_', '_email_analysis_')
-        review_output_csv = output_csv.replace('_analysis_', '_review_queue_')
-        cluster_output_csv = output_csv.replace('_analysis_', '_cluster_summary_')
-        cohort_output_json = output_csv.replace('_analysis_', '_cohort_summary_').replace('.csv', '.json')
+        paths = self._derive_output_paths(output_csv)
+        domain_output_csv = paths["domain"]
+        email_output_csv = paths["email"]
+        review_output_csv = paths["review"]
+        cluster_output_csv = paths["cluster"]
+        cohort_output_json = paths["cohort"]
 
         fieldnames_domain = [
             "domain", "has_mx", "has_a", "has_spf", "has_dmarc",
@@ -1985,25 +2386,20 @@ class EmailDomainAnalyzer:
         print("\n" + "=" * 60)
         print(f"📊 Starting chunked analysis (Chunk size: {chunk_size} rows)")
         print(f"   🚀 Fully Async Pipeline Mode")
-        print(f"   📁 Output file: {output_csv}")
+        print(f"   📁 Output prefix: {output_csv}")
         print("=" * 60)
 
         f_in = None
         try:
-            if not os.path.exists(input_file):
-                print(f"Error: File '{input_file}' not found.")
-                return
-
-            f_in = open(input_file, 'r', newline='', encoding='utf-8', errors='replace')
+            f_in = open(input_file, 'r', newline='', encoding='utf-8-sig', errors='replace')
 
             reader = None
             header = []
             if file_type == 'csv':
                 reader = csv.reader(f_in)
                 header = next(reader, None)
-                if header is not None:
+                if header:
                     header_map = {str(col).lower().strip(): i for i, col in enumerate(header)}
-                    peek_row = None
                     if email_column_name:
                         lookup = email_column_name.lower().strip()
                         if lookup not in header_map:
@@ -2011,10 +2407,11 @@ class EmailDomainAnalyzer:
                         email_column = header_map[lookup]
                         print(f"📧 Using requested column: '{header[email_column]}' (index {email_column})")
                     elif email_column == 0 and header[0].lower().strip() != 'email':
-                        peek_row = next(reader, None)
-                        if peek_row:
-                            reader = itertools.chain([peek_row], reader)
-                        email_column, detected_name = self.detect_email_column(header, peek_row)
+                        sample_rows = list(itertools.islice(reader, 20))
+                        if sample_rows:
+                            reader = itertools.chain(sample_rows, reader)
+                        peek_row = sample_rows[0] if sample_rows else None
+                        email_column, detected_name = self.detect_email_column(header, peek_row, sample_rows=sample_rows)
                         print(f"📧 Auto-detected analysis column: '{detected_name}' (index {email_column})")
 
                     # Auto-detect engagement columns from header
@@ -2037,33 +2434,31 @@ class EmailDomainAnalyzer:
             else:
                 reader = f_in
 
+            rows_skipped = 0
             total_rows_processed = 0
             chunk_index = 1
             domain_results: Dict[str, dict] = {}
-            
+
             if skip_rows > 0:
                 print(f"⏩ Fast-forwarding and skipping the first {skip_rows} rows...")
                 for _ in range(skip_rows):
                     try:
                         next(reader)
-                        total_rows_processed += 1
+                        rows_skipped += 1
                     except StopIteration:
                         break
-            
-            while True:
-                chunk_rows = []
-                try:
-                    for _ in range(chunk_size):
-                        row = next(reader)
-                        chunk_rows.append(row)
-                except StopIteration:
-                    pass
 
+            while True:
+                chunk_rows = list(itertools.islice(reader, chunk_size))
                 if not chunk_rows:
                     break
 
+                if chunk_index > 1:
+                    # Recycle resolver cleanly between chunks without spamming the self-test
+                    self.resolver = self._create_resolver()
+
                 total_rows_processed += len(chunk_rows)
-                
+
                 # Extract unique domains in this chunk
                 chunk_domains = set()
                 for row in chunk_rows:
@@ -2071,43 +2466,42 @@ class EmailDomainAnalyzer:
                         entry = row[email_column] if len(row) > email_column else ""
                     else:
                         entry = row.strip() if isinstance(row, str) else ""
-                    
+
                     if entry:
                         d = self.extract_domain(entry)
                         if d:
                             chunk_domains.add(d)
-                
-                # Filter domains we need to process (not in cache)
-                domains_to_process = [d for d in chunk_domains if DOMAIN_RESULT_CACHE.get(d) is None]
-                
+
+                # Separate domains already in cache (copied per-run so finalization never
+                # mutates cached baselines or leaks domains across runs) from new domains.
+                domains_to_process = []
+                for d in chunk_domains:
+                    if d in domain_results:
+                        continue
+                    cached_res = DOMAIN_RESULT_CACHE.get(d, _CACHE_MISSING)
+                    if cached_res is not _CACHE_MISSING and isinstance(cached_res, dict):
+                        domain_results[d] = dict(cached_res)
+                    else:
+                        domains_to_process.append(d)
+
                 if domains_to_process:
                     print(f"\r⏳ Chunk {chunk_index} | Rows: {total_rows_processed} | New Domains: {len(domains_to_process)}...", end='')
                     tasks = [asyncio.create_task(self.process_domain_pipeline(d)) for d in domains_to_process]
-                    
+
                     completed_in_chunk = 0
                     total_in_chunk = len(tasks)
                     for coro in asyncio.as_completed(tasks):
                         res = await coro
-                        DOMAIN_RESULT_CACHE.set(res["domain"], res)
+                        DOMAIN_RESULT_CACHE.set(res["domain"], dict(res))
                         domain_results[res["domain"]] = res
-                        
+
                         completed_in_chunk += 1
                         if completed_in_chunk % 50 == 0 or completed_in_chunk == total_in_chunk:
-                             print(f"\r⏳ Chunk {chunk_index} | Rows: {total_rows_processed} | Domains: {completed_in_chunk}/{total_in_chunk} ({(completed_in_chunk/total_in_chunk)*100:.1f}%)", end='')
+                            print(f"\r⏳ Chunk {chunk_index} | Rows: {total_rows_processed} | Domains: {completed_in_chunk}/{total_in_chunk} ({(completed_in_chunk/total_in_chunk)*100:.1f}%)", end='')
                 else:
-                     print(f"\r⏳ Chunk {chunk_index} | Rows: {total_rows_processed} | All domains cached...", end='')
-                    
-                chunk_index += 1
-                
-                # Reset resolver periodically to prevent underlying pycares C-level file descriptor exhaust
-                self.resolver = None
-                await self.setup()
+                    print(f"\r⏳ Chunk {chunk_index} | Rows: {total_rows_processed} | All domains cached...", end='')
 
-            # Pull cached results for domains that were already known before this run
-            for key in list(DOMAIN_RESULT_CACHE.cache.keys()):
-                value = DOMAIN_RESULT_CACHE.get(key)
-                if isinstance(value, dict) and value.get("domain"):
-                    domain_results[value["domain"]] = value
+                chunk_index += 1
 
             cohort_summary = self.finalize_domain_results(domain_results)
 
@@ -2120,21 +2514,16 @@ class EmailDomainAnalyzer:
             # Re-open input and write final email-level CSV with enriched domain signals
             with open(email_output_csv, 'w', newline='', encoding='utf-8') as f_email:
                 email_writer = csv.writer(f_email)
-                if file_type == 'csv':
-                    email_writer.writerow((header or []) + fieldnames_domain + fieldnames_email_flags)
-                    f_in_re = open(input_file, 'r', newline='', encoding='utf-8', errors='replace')
-                    reader_re = csv.reader(f_in_re)
-                    _ = next(reader_re, None)
-                    if skip_rows > 0:
-                        for _ in range(skip_rows):
-                            try:
-                                next(reader_re)
-                            except StopIteration:
-                                break
-                else:
-                    email_writer.writerow(["email"] + fieldnames_domain + fieldnames_email_flags)
-                    f_in_re = open(input_file, 'r', newline='', encoding='utf-8', errors='replace')
-                    reader_re = f_in_re
+                f_in_re = open(input_file, 'r', newline='', encoding='utf-8-sig', errors='replace')
+                try:
+                    if file_type == 'csv':
+                        email_writer.writerow((header or []) + fieldnames_domain + fieldnames_email_flags)
+                        reader_re = csv.reader(f_in_re)
+                        _ = next(reader_re, None)
+                    else:
+                        email_writer.writerow(["email"] + fieldnames_domain + fieldnames_email_flags)
+                        reader_re = f_in_re
+
                     if skip_rows > 0:
                         for _ in range(skip_rows):
                             try:
@@ -2142,7 +2531,6 @@ class EmailDomainAnalyzer:
                             except StopIteration:
                                 break
 
-                try:
                     for row in reader_re:
                         if file_type == 'csv':
                             entry = row[email_column] if len(row) > email_column else ""
@@ -2179,6 +2567,8 @@ class EmailDomainAnalyzer:
 
             print("\n")
             print("\n🎉 Analysis Complete!")
+            if rows_skipped > 0:
+                print(f"   ⏩ Rows skipped:         {rows_skipped}")
             print(f"   ✅ Total rows processed: {total_rows_processed}")
             print(f"   📄 Domain-level results saved to: {domain_output_csv}")
             print(f"   📄 Email-level results saved to:  {email_output_csv}")
@@ -2235,6 +2625,11 @@ def main():
             help="Enable WHOIS / registry-age enrichment for organizational domains"
         )
         parser.add_argument(
+            "--no-history",
+            action="store_true",
+            help="Disable reading and writing local domain run history"
+        )
+        parser.add_argument(
             "--column",
             dest="email_column_name",
             help="CSV column name to analyze, e.g. recipient or recipientDomain"
@@ -2264,25 +2659,31 @@ def main():
             check_website=not args.dns_only,
             enable_whois=args.whois,
             dns_concurrency=args.dns_concurrency,
-            dns_qps=args.dns_qps
+            dns_qps=args.dns_qps,
+            enable_history=not args.no_history,
         )
 
         output_csv = analyzer.generate_output_filename(input_file)
         if skip_rows > 0:
-            output_csv = output_csv.replace('.csv', f'_resumed_{skip_rows}.csv')
-            
-        print(f"\nAnalysis will be written to: {output_csv}")
+            stem, ext = os.path.splitext(output_csv)
+            output_csv = f"{stem}_resumed_{skip_rows}{ext}"
+
+        paths = analyzer._derive_output_paths(output_csv)
+        print(f"\nAnalysis outputs:")
+        print(f"  Domain CSV: {paths['domain']}")
+        print(f"  Email CSV:  {paths['email']}")
         print(f"Website checks: {'off' if args.dns_only else 'on'}")
         print(f"Catch-all probing: {'on' if args.enable_catch_all else 'off'}")
         print(f"WHOIS enrichment: {'on' if args.whois else 'off'}")
+        print(f"History tracking: {'off' if args.no_history else 'on'}")
         print(f"DNS throttle: {args.dns_qps:g} queries/sec, {args.dns_concurrency} concurrent")
 
         start = time.time()
-        
+
         # Python 3.8+ for asyncio fix on Windows, though script assumes Unix/generic mostly
         if sys.platform == 'win32':
-             asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
-        
+            asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+
         asyncio.run(analyzer.process_entries_async(
             input_file,
             file_type,
@@ -2291,17 +2692,19 @@ def main():
             skip_rows=skip_rows,
             email_column_name=args.email_column_name,
         ))
-        
+
         elapsed = time.time() - start
 
         print(f"\nCompleted in {elapsed:.2f} seconds")
-        print(f"Results saved to '{output_csv}'")
+        print(f"Results saved to '{paths['domain']}' and '{paths['email']}'")
 
     except KeyboardInterrupt:
         print("\nInterrupted by user")
+        sys.exit(130)
     except Exception as e:
         print(f"Error: {e}")
         logging.error(f"Application error: {e}", exc_info=True)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

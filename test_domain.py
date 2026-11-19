@@ -10,4 +10,5 @@ async def test():
     
     await analyzer.cleanup()
 
-asyncio.run(test())
+if __name__ == "__main__":
+    asyncio.run(test())
