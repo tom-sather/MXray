@@ -7,19 +7,19 @@ High-performance async email domain analyzer for deliverability diagnostics. Pro
 Given an input file of email addresses or domains, the tool runs a full diagnostic pipeline on every unique domain:
 
 1. **DNS lookups** — MX, A, NS, SPF, and DMARC (with cascading organizational domain fallback)
-2. **MX provider classification** — Maps MX records to ~40 known providers (Google, Microsoft, Yahoo, Proofpoint, Mimecast, Barracuda, etc.)
-3. **Website check** — HTTP fetch with parking page detection, SEO spam/gambling detection, and hacked medical site identification
+2. **MX provider classification** — Maps MX records to 70+ known providers and infrastructure rules (Google, Microsoft, Yahoo, Proofpoint, Mimecast, Barracuda, Amazon SES, trap networks, etc.)
+3. **Website check** — HTTP fetch (with HTTPS fallback) for parking page detection, SEO spam/gambling detection, and hacked medical site identification
 4. **Spam trap detection** — Matches MX records against known trap infrastructure (Erinn network, emaildbox.pro, catchservers, park-mx.above.com, inbound-mx, etc.). A trap MX outranks parking signals.
-5. **Disposable email detection** — Identifies disposable/throwaway MX providers (Mailinator, Guerrilla Mail, TempMail, etc.)
+5. **Disposable email detection** — Identifies disposable/throwaway MX providers and shared rotating disposable MX IPs (Mailinator, Guerrilla Mail, TempMail, etc.)
 6. **Parked domain detection** — Via MX patterns, NS patterns, and HTTP content analysis
-7. **Typo detection** — Damerau-Levenshtein distance-1 matching against the MAGY 2025 canonical consumer domain list (Gmail, Outlook, Yahoo, iCloud, and ~300 regional variants)
+7. **Typo detection** — Damerau-Levenshtein distance-1 matching against the MAGY 2025 canonical consumer domain list (Gmail, Outlook, Yahoo, iCloud, and ~300 regional variants), including cross-TLD typos like `gmail.con` and `gmail.cm`
 8. **Null MX detection** — Flags RFC 7505 null MX records (domains that explicitly reject all mail)
 9. **Optional catch-all probing** — With `--catch-all`, performs a low-volume SMTP `RCPT TO` probe against MX hosts and labels domains as `accept_all`, `rejects_random`, `inconclusive`, or `skipped`
 10. **Risk scoring** — Produces domain-level and email-level risk scores and levels (`Low`, `Medium`, `High`, `Critical`) based on combined signals
-11. **MX intelligence** — Maps MX hosts to provider, infrastructure family, risk tier, and signal flags using [`mx_rules.json`](/Users/tomsather/scripts/github/NewMXTool/mx_rules.json)
-12. **Optional WHOIS enrichment** — With `--whois`, fetches organizational-domain registration age and status as an extra risk signal
+11. **MX intelligence** — Maps MX hosts to provider, infrastructure family, risk tier, and signal flags using [`mx_rules.json`](mx_rules.json)
+12. **Optional WHOIS enrichment** — With `--whois`, fetches organizational-domain registration age via port-43 WHOIS with automatic RDAP fallback (`rdap.org`)
 13. **Cohort and cluster analysis** — Detects typo-heavy cohorts, risky infrastructure clusters, and repeated suspicious MX families across a client list
-14. **Overrides and history** — Supports local allowlist/known-bad overrides and keeps a lightweight per-domain history file for change detection
+14. **Overrides and history** — Supports local allowlist/known-bad overrides and maintains a local SQLite per-domain history index for change detection
 
 At the email level, it also flags:
 
@@ -92,7 +92,7 @@ anotherdomain.org
 someone@healthcare.edu
 ```
 
-**CSV file** — The tool auto-detects the email or domain column from common recipient headers and the first data row. Use `--column NAME` when an export contains multiple address-like columns. It also auto-detects engagement columns (`time since last engagement`, `opens`, `clicks`) if present.
+**CSV file** — Supports UTF-8 (including Excel UTF-8 BOM) CSVs and auto-detects the email or domain column from common recipient headers and up to the first 20 data rows. Use `--column NAME` when an export contains multiple address-like columns. It also auto-detects engagement columns (`time since last engagement`, `opens`, `clicks`) if present.
 
 ## Output
 
@@ -114,7 +114,7 @@ One row per unique domain with fields:
 | `mx_family` | Normalized infrastructure family / parent domain for the MX |
 | `mx_risk_tier` | MX risk tier such as `low`, `contextual`, `elevated`, or `high` |
 | `mx_signal_flags` | Pipe-delimited MX flags such as `forwarding`, `routing`, `shared-hosting`, or `known-bad` |
-| `website_status` | `live`, `parked`, `spam`, `dead`, `error`, or `unknown` |
+| `website_status` | `live`, `parked`, `spam`, `dead`, `error`, `skipped`, or `unknown` |
 | `website_details` | Detail string (HTTP status, parking phrase, spam type) |
 | `redirect_url` | Final URL after redirects |
 | `catch_all_status` | `accept_all`, `rejects_random`, `inconclusive`, or `skipped` |
@@ -198,7 +198,7 @@ These address-shape fields are heuristics for review and measurement. They do no
 
 ## MX Rules
 
-MX intelligence is driven by [`mx_rules.json`](/Users/tomsather/scripts/github/NewMXTool/mx_rules.json). Each rule can define:
+MX intelligence is driven by [`mx_rules.json`](mx_rules.json). Each rule can define:
 
 - `name`
 - `family`
@@ -208,34 +208,34 @@ MX intelligence is driven by [`mx_rules.json`](/Users/tomsather/scripts/github/N
 - `flags`
 - `patterns`
 
-That lets you tune suspicious provider heuristics without editing Python. A good workflow is to add new trap or forwarding families there first, then only touch code if you need a new kind of signal.
+That lets you tune suspicious provider heuristics without editing Python. Patterns match on DNS label boundaries (with optional single-label `*` wildcards such as `inbound-smtp.*.amazonaws.com`), and `Trap Network`, `Disposable`, and `Parking` categories flow directly into domain status classification.
 
 ## Performance
 
 The tool is designed for large list processing (100K–1M+ rows). Key design choices:
 
-- **Fully async** — DNS and HTTP run concurrently via `asyncio` with semaphore-controlled concurrency
+- **Fully async** — DNS and HTTP run concurrently via `asyncio` with semaphore- and QPS-controlled concurrency
 - **Domain-level deduplication** — Each unique domain is processed once, then cached and mapped back to all rows
-- **Three-tier LRU caching** — DNS results (100K capacity), website results (50K), and domain analysis results (500K)
+- **O(1) LRU caching** — `OrderedDict`-backed caches for DNS (100K capacity, including negative TXT results), website (50K), WHOIS (100K), and domain analysis results (500K)
 - **Chunked streaming** — Processes input in 50K-row chunks to bound memory usage
-- **Resolver recycling** — Periodically resets the DNS resolver between chunks to prevent pycares file descriptor exhaustion
-- **Fail-fast website cache** — Dead/errored sites are cached separately to avoid re-checking
-- **Second-pass scoring** — Unique domains are processed first, then cohort/cluster/history signals are applied before final CSV export
+- **Resolver recycling** — Resets the `dnspython` async resolver cleanly between chunks
+- **Lazy SQLite history** — Queries only domains seen in the current run instead of loading the entire history file into memory
+- **Second-pass scoring** — Unique domains are processed first, then overrides, cohort/cluster, and history signals are applied before final CSV export
 
 History changes are informational because a change may be an improvement or a deterioration. A domain whose previous recorded level was `High` or `Critical` retains a small historical-risk weight, but the change itself does not raise the score.
 
 ## Catch-All Notes
 
-Catch-all probing is off by default. It opens an SMTP session, sends `EHLO` / `HELO`, `MAIL FROM`, and one random `RCPT TO`, then stops before `DATA`.
+Catch-all probing is off by default. It opens an SMTP session against the highest-priority MX hosts (sorted by RFC 5321 preference), sends `EHLO` / `HELO`, `MAIL FROM`, and one random `RCPT TO`, then stops before `DATA`.
 
 - Treat `accept_all` as a strong risk signal, not proof of a spam trap
 - Treat `rejects_random` as helpful but not definitive
 - Treat `inconclusive` as normal on some providers, especially from residential IPs or rate-limited networks
-- Use the feature carefully on large lists; some providers tarpits or throttle SMTP probes
+- Use the feature carefully on large lists; some providers tarpit or throttle SMTP probes
 
 ## WHOIS Notes
 
-WHOIS enrichment is off by default. It queries the organizational domain, asks IANA for the correct WHOIS server, then tries to parse the creation date from the registry response.
+WHOIS enrichment is off by default. It queries the organizational domain, resolves and caches the TLD's WHOIS server from IANA, parses the creation date in UTC (using Verisign's `domain <name>` syntax where required), and falls back to RDAP (`rdap.org`) when port-43 WHOIS is unavailable or unparsed.
 
 - Treat WHOIS age as a helpful extra signal, not a required one
 - Some TLDs do not expose a parseable creation date
@@ -246,14 +246,14 @@ WHOIS enrichment is off by default. It queries the organizational domain, asks I
 
 Local override files:
 
-- [`domain_allowlist.csv`](/Users/tomsather/scripts/github/NewMXTool/domain_allowlist.csv)
-- [`domain_known_bad.csv`](/Users/tomsather/scripts/github/NewMXTool/domain_known_bad.csv)
-- [`domain_suppressions.csv`](/Users/tomsather/scripts/github/NewMXTool/domain_suppressions.csv)
+- [`domain_allowlist.csv`](domain_allowlist.csv)
+- [`domain_known_bad.csv`](domain_known_bad.csv)
+- [`domain_suppressions.csv`](domain_suppressions.csv)
 
 Use them for:
 
-- Domains that look suspicious but are legitimate for your clients
-- Domains you already know should be reviewed or suppressed
+- Domains that look suspicious but are legitimate for your clients (`domain_allowlist.csv` always takes precedence)
+- Confirmed spam-trap or known-bad domains (`domain_known_bad.csv`) and bulk suppression exports (`domain_suppressions.csv`; canonical MAGY consumer mailbox domains are automatically protected from bulk suppression matches)
 - Quick tuning without changing Python code
 
 ## Additional Outputs
@@ -265,6 +265,12 @@ Each run also writes:
 - `*_cohort_summary_*.json` — Run-level anomaly summary
 - `mxray_history.sqlite` — Local SQLite history index (migrated automatically from legacy `mxray_history.jsonl` if present) used for fast per-domain change detection without loading the full history into memory
 
+## Running Tests
+
+```bash
+python3 -m unittest discover -v
+```
+
 ## Repo Layout
 
 Primary project files live at the repo root.
@@ -273,5 +279,6 @@ Primary project files live at the repo root.
 - `README.md` — current documentation
 - `mx_rules.json` — MX provider/risk rules
 - `domain_allowlist.csv` / `domain_known_bad.csv` / `domain_suppressions.csv` — local tuning inputs
+- `test_mxray_columns.py` / `test_mxray_patterns.py` / `test_mxray_fixes.py` — unit test suite
 
-Older prototype scripts and historical docs are kept in [`legacy/`](/Users/tomsather/scripts/github/NewMXTool/legacy).
+Older prototype scripts and historical docs are kept in [`legacy/`](legacy).
