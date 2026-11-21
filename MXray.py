@@ -14,6 +14,7 @@ from contextlib import closing
 from datetime import datetime, timezone
 from typing import List, Dict, Optional, Set, Tuple
 from collections import defaultdict, Counter, OrderedDict
+from urllib.parse import urljoin, urlparse
 import uuid
 import warnings
 import socket
@@ -58,6 +59,7 @@ CONN_TIMEOUT = 5           # HTTP connection & read timeout - super aggressive f
 SMTP_TIMEOUT = 8           # SMTP connect / read timeout
 WHOIS_TIMEOUT = 8          # WHOIS connect / read timeout
 MAX_HTML_SIZE = 128 * 1024 # Stop reading HTML after 128KB to avoid OOM
+JS_REDIRECT_STUB_MAX = 2048 # Only follow JS redirects on pages this small (redirect stubs)
 MAX_WHOIS_SIZE = 128 * 1024 # Cap port-43 WHOIS responses to protect against tarpits
 MAX_SMTP_LINES = 100       # Cap multi-line SMTP responses to protect against tarpits
 CHECK_WEBSITE = True       # Flip to False for DNS-only runs
@@ -289,7 +291,8 @@ class EmailDomainAnalyzer:
             "parkingcrew.net", "vparking.com", "domainparkingserver.net",
             "fabulous.com", "cashparking.com", "smartname.com",
             "domainnamesales.com", "uniregistrymarket.link",
-            "parklogic.com", "dns.parkpage.foundationapi.com"
+            "parklogic.com", "dns.parkpage.foundationapi.com",
+            "renewyourname.net",  # Tucows expired/aftermarket parking NS
         ]
 
         self.parking_regexes = [
@@ -301,6 +304,17 @@ class EmailDomainAnalyzer:
                 "inquire about this domain", "this domain is registered", "lb_check"
             ]
         ]
+        # Script markers left by registrar parking landers (GoDaddy CashParking
+        # "/lander" pages carry no visible parking text, only these globals).
+        self.parking_marker_regexes = [
+            re.compile(r'\bap\s*:\s*["\']parking["\']'),
+            re.compile(r'\bwindow\.lander_system\s*='),
+        ]
+        # Stub pages that only bounce the visitor elsewhere via JavaScript.
+        self.js_redirect_regex = re.compile(
+            r'(?:window\.|document\.|top\.)?location(?:\.href)?\s*=\s*["\']([^"\']+)["\']'
+            r'|location\.(?:replace|assign)\(\s*["\']([^"\']+)["\']'
+        )
 
         self.medical_regexes = [
             re.compile(r'\b' + re.escape(k) + r'\b') for k in [
@@ -1091,7 +1105,27 @@ class EmailDomainAnalyzer:
 
     # ----------------- Website checking (Async String Search) -----------------
 
-    async def _fetch_website_url(self, url: str) -> dict:
+    def _js_redirect_target(self, page_url: str, text: str) -> str:
+        """Return a same-site URL that a stub page redirects to via JavaScript, or ""."""
+        if len(text) > JS_REDIRECT_STUB_MAX:
+            return ""  # Real pages are bigger; only follow tiny redirect stubs
+        match = self.js_redirect_regex.search(text)
+        if not match:
+            return ""
+        target = urljoin(page_url, match.group(1) or match.group(2))
+        parsed = urlparse(target)
+        if parsed.scheme not in ("http", "https"):
+            return ""
+
+        def bare(host: str) -> str:
+            host = (host or "").lower()
+            return host[4:] if host.startswith("www.") else host
+
+        if bare(parsed.hostname) != bare(urlparse(page_url).hostname):
+            return ""
+        return target
+
+    async def _fetch_website_url(self, url: str, follow_js: bool = True) -> dict:
         async with self.session.get(url, allow_redirects=True) as resp:
             redirect_url = str(resp.url) if resp.history else ""
 
@@ -1106,17 +1140,33 @@ class EmailDomainAnalyzer:
                     break  # We have enough text to find a parking phrase
 
             text = content_bytes.decode('utf-8', errors='ignore').lower()
+            final_url = str(resp.url)
+            http_status = resp.status
 
-            if any(regex.search(text) for regex in self.parking_regexes):
-                return {"status": "parked", "details": "Domain appears parked/for sale via HTTP", "redirect_url": redirect_url}
+        if any(regex.search(text) for regex in self.parking_regexes):
+            return {"status": "parked", "details": "Domain appears parked/for sale via HTTP", "redirect_url": redirect_url}
 
-            if any(regex.search(text) for regex in self.spam_regexes):
-                # If it has gambling spam but also medical terms, it's likely a hacked hospital/clinic
-                if any(regex.search(text) for regex in self.medical_regexes):
-                    return {"status": "spam", "details": "Hacked/Compromised Medical Website (SEO Spam detected)", "redirect_url": redirect_url}
-                return {"status": "spam", "details": "Website appears to be SEO spam / gambling", "redirect_url": redirect_url}
+        if any(regex.search(text) for regex in self.parking_marker_regexes):
+            return {"status": "parked", "details": "Registrar parking lander detected via HTTP", "redirect_url": redirect_url}
 
-            return {"status": "live", "details": f"HTTP {resp.status}", "redirect_url": redirect_url}
+        if follow_js:
+            target = self._js_redirect_target(final_url, text)
+            if target:
+                try:
+                    followed = await self._fetch_website_url(target, follow_js=False)
+                except Exception:
+                    followed = None
+                if followed and followed.get("status") in ("parked", "spam"):
+                    followed["redirect_url"] = target
+                    return followed
+
+        if any(regex.search(text) for regex in self.spam_regexes):
+            # If it has gambling spam but also medical terms, it's likely a hacked hospital/clinic
+            if any(regex.search(text) for regex in self.medical_regexes):
+                return {"status": "spam", "details": "Hacked/Compromised Medical Website (SEO Spam detected)", "redirect_url": redirect_url}
+            return {"status": "spam", "details": "Website appears to be SEO spam / gambling", "redirect_url": redirect_url}
+
+        return {"status": "live", "details": f"HTTP {http_status}", "redirect_url": redirect_url}
 
     async def check_website(self, domain: str) -> dict:
         cached = WEBSITE_CACHE.get(domain, _CACHE_MISSING)

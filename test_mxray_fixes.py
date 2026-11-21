@@ -401,6 +401,70 @@ class WhoisSmtpWebsiteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res["status"], "live")
         self.assertEqual(called_urls, ["http://httpsonly.example", "https://httpsonly.example"])
 
+    def _fake_session(self, pages):
+        """Session whose get() serves pages[url] -> (status, html)."""
+        class FakeContent:
+            def __init__(self, body):
+                self.body = body
+
+            async def iter_chunked(self, _size):
+                yield self.body
+
+        class FakeResp:
+            def __init__(self, url, status, body):
+                self.url, self.status, self.history = url, status, []
+                self.content = FakeContent(body.encode())
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return False
+
+        requested = []
+
+        def get(url, allow_redirects=True):
+            requested.append(url)
+            status, body = pages[url]
+            return FakeResp(url, status, body)
+
+        return SimpleNamespace(get=get), requested
+
+    async def test_js_redirect_to_parking_lander_is_parked(self):
+        session, requested = self._fake_session({
+            "http://parked.example": (200, '<script>window.onload=function(){window.location.href="/lander"}</script>'),
+            "http://parked.example/lander": (200, '<script>window.LANDER_SYSTEM="CP";window._trfd.push({ap:"parking"})</script>'),
+        })
+        self.analyzer.session = session
+        res = await self.analyzer._fetch_website_url("http://parked.example")
+        self.assertEqual(res["status"], "parked")
+        self.assertEqual(res["redirect_url"], "http://parked.example/lander")
+        self.assertEqual(requested, ["http://parked.example", "http://parked.example/lander"])
+
+    async def test_js_redirect_to_live_page_stays_live(self):
+        session, _ = self._fake_session({
+            "http://shop.example": (200, '<script>location.replace("/home")</script>'),
+            "http://shop.example/home": (200, "<html><body>Welcome to our shop</body></html>"),
+        })
+        self.analyzer.session = session
+        res = await self.analyzer._fetch_website_url("http://shop.example")
+        self.assertEqual(res["status"], "live")
+        self.assertEqual(res["redirect_url"], "")
+
+    async def test_js_redirect_to_other_host_is_not_followed(self):
+        session, requested = self._fake_session({
+            "http://hop.example": (200, '<script>window.location="https://elsewhere.example/lander"</script>'),
+        })
+        self.analyzer.session = session
+        res = await self.analyzer._fetch_website_url("http://hop.example")
+        self.assertEqual(res["status"], "live")
+        self.assertEqual(requested, ["http://hop.example"])
+
+    def test_renewyourname_ns_is_parking_infrastructure(self):
+        parked, reason = self.analyzer.is_parked_infrastructure([], ["ns1.renewyourname.net"])
+        self.assertTrue(parked)
+        self.assertIn("renewyourname.net", reason)
+
     def test_root_for_website_check_matches_bare_and_subdomains(self):
         self.assertEqual(self.analyzer.root_for_website_check("gmail.com"), "google.com")
         self.assertEqual(self.analyzer.root_for_website_check("mail.gmail.com"), "google.com")
