@@ -108,6 +108,17 @@ class AddressPatternTests(unittest.TestCase):
                     (False, ""),
                 )
 
+    def test_two_missing_letters(self):
+        for domain, expected in (
+            ("ouook.com", "outlook.com"),
+            ("icod.com", "icloud.com"),
+            ("ouook.net", ""),
+            ("ouook.example.com", ""),
+            ("outlook.com", ""),
+        ):
+            with self.subTest(domain=domain):
+                self.assertEqual(self.analyzer.detect_typo_domain(domain), (bool(expected), expected))
+
     def test_typo_detection_still_flags_gmail_misspelling(self):
         self.assertEqual(
             self.analyzer.detect_typo_domain("gmai.com"),

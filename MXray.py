@@ -460,6 +460,13 @@ class EmailDomainAnalyzer:
             self.CANONICAL_CONSUMER_DOMAINS,
             key=lambda d: (0 if d.endswith(".com") else 1, d),
         )
+        # Keep the two-deletion check limited to five consumer .com domains.
+        self._two_missing_letters: Dict[str, str] = {}
+        for brand in ("gmail", "yahoo", "outlook", "hotmail", "icloud"):
+            for first, second in itertools.combinations(range(len(brand)), 2):
+                shortened = brand[:first] + brand[first + 1:second] + brand[second + 1:]
+                self._two_missing_letters[shortened + ".com"] = brand + ".com"
+
         self._canonical_by_tld: Dict[str, List[str]] = {}
         self._canonical_by_len: Dict[int, List[str]] = {}
         for d in sorted_canonical:
@@ -1424,7 +1431,7 @@ class EmailDomainAnalyzer:
         return False
 
     def detect_typo_domain(self, domain: str) -> Tuple[bool, str]:
-        """Check if domain is within 1 edit of a canonical consumer mailbox domain.
+        """Flag one-edit consumer-domain typos and selected two-letter deletions.
 
         Returns (is_possible_typo, canonical_match).
         Uses MAGY 2025 as the reference list of real consumer domains.
@@ -1458,6 +1465,9 @@ class EmailDomainAnalyzer:
         for candidate in cross_candidates:
             if _is_one_edit_away(domain, candidate):
                 return True, candidate
+
+        if domain in self._two_missing_letters and domain not in self.allowlisted_domains:
+            return True, self._two_missing_letters[domain]
 
         return False, ""
 
