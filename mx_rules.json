@@ -659,7 +659,7 @@
       "risk_tier": "high",
       "risk_weight": 40,
       "flags": ["parking"],
-      "patterns": ["sedoparking.com", "parkingcrew.net", "bodis.com", "fabulous.com"]
+      "patterns": ["sedoparking.com", "parkingcrew.net", "bodis.com", "fabulous.com", "alltheemails.com"]
     }
   ]
 }

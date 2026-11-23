@@ -281,6 +281,7 @@ class EmailDomainAnalyzer:
         # Specific MX providers known for parking.
         # park-mx.above.com lives in TRAP_MX_PATTERNS instead (see above).
         self.PARKED_MX_PATTERNS = [
+            "alltheemails.com",
             "sedoparking.com", "parkingcrew.net",
             "bodis.com", "fabulous.com",
         ]
