@@ -88,7 +88,7 @@ for row in rows:
 
 Each dict has `email` (the entry as given) followed by every column of the email-level CSV described under [Output](#output).
 
-Check `risk_level` as well as `status`. `status` describes the domain's mail setup; a domain on the known-bad list can still show `Valid` there while `risk_level` is `Critical`.
+Check `risk_level` as well as `status`. `status` describes the domain's mail setup plus your own suppression lists (a listed domain reads `Suppressed`, never `Valid`). Other signals, such as a typo of a consumer domain that is not on a list, show up only in `risk_level` and `risk_factors`.
 
 | Option | Default | Meaning |
 |--------|---------|---------|
@@ -187,7 +187,7 @@ One row per unique domain with fields:
 | `historical_last_risk_level` | Previous risk level from history |
 | `historical_last_risk_score` | Previous risk score from history |
 | `historical_status_changed` | Whether status or risk level changed since history; reported as context without adding risk points |
-| `status` | Final classification: `Valid`, `Invalid`, `Parked`, `Trap`, `Disposable`, `Suspicious`, `Unknown` |
+| `status` | Final classification: `Valid`, `Invalid`, `Parked`, `Trap`, `Disposable`, `Suspicious`, `Suppressed`, `Unknown`. `Suppressed` means the domain is in `domain_known_bad.csv` or `domain_suppressions.csv` and its DNS would otherwise have read `Valid` or `Unknown` |
 | `reason` | Human-readable explanation of the status |
 | `risk_score` | Domain spam-trap / deliverability risk score from 0-100 |
 | `risk_level` | `Low`, `Medium`, `High`, or `Critical` |

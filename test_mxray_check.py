@@ -104,7 +104,9 @@ class CheckApiTests(unittest.TestCase):
         with self._patch_pipeline():
             rows = MXray.check(["info@6gmail.com"])
         self.assertEqual(rows[0]["override_status"], "known_bad")
+        self.assertEqual(rows[0]["status"], "Suppressed")
         self.assertTrue(rows[0]["is_role_account"])
+
 
     def test_history_is_off_by_default(self):
         with self._patch_pipeline(), \
@@ -129,6 +131,53 @@ class CheckApiTests(unittest.TestCase):
         with self._patch_pipeline():
             rows = asyncio.run(call())
         self.assertEqual(rows[0]["status"], "Valid")
+
+
+class SuppressedStatusTests(unittest.TestCase):
+    def setUp(self):
+        self.analyzer = MXray.EmailDomainAnalyzer(check_website=False, enable_history=False)
+        self.listed = "6gmail.com"  # in domain_known_bad.csv
+        self.assertIn(self.listed, self.analyzer.known_bad_domains)
+
+    def _finalize(self, domain, status, reason="Domain has valid MX records"):
+        results = {domain: fake_result(domain, status=status, reason=reason)}
+        self.analyzer.finalize_domain_results(results)
+        return results[domain]
+
+    def test_listed_domain_with_clean_dns_reads_suppressed_not_valid(self):
+        result = self._finalize(self.listed, "Valid")
+        self.assertEqual(result["status"], "Suppressed")
+        self.assertIn("domain_known_bad.csv", result["reason"])
+        self.assertIn("Domain has valid MX records", result["reason"])
+
+    def test_listed_domain_with_unknown_dns_reads_suppressed(self):
+        self.assertEqual(self._finalize(self.listed, "Unknown")["status"], "Suppressed")
+
+    def test_more_specific_bad_statuses_are_kept(self):
+        for status in ("Trap", "Parked", "Disposable", "Invalid", "Suspicious"):
+            with self.subTest(status=status):
+                self.assertEqual(self._finalize(self.listed, status)["status"], status)
+
+    def test_unlisted_domain_keeps_its_status(self):
+        result = self._finalize("good.example", "Valid")
+        self.assertEqual(result["status"], "Valid")
+        self.assertEqual(result["override_status"], "")
+
+    def test_risk_score_is_the_same_as_before_the_status_change(self):
+        result = self._finalize(self.listed, "Valid")
+        baseline = fake_result(self.listed, status="Valid")
+        baseline["override_status"] = "known_bad"
+        expected_score, expected_level, _ = self.analyzer.score_domain_risk(baseline)
+        self.assertEqual(result["risk_score"], expected_score)
+        self.assertEqual(result["risk_level"], expected_level)
+
+    def test_finalizing_twice_does_not_nest_the_reason(self):
+        results = {self.listed: fake_result(self.listed, status="Valid")}
+        self.analyzer.finalize_domain_results(results)
+        first = dict(results[self.listed])
+        self.analyzer.finalize_domain_results(results)
+        self.assertEqual(results[self.listed]["status"], "Suppressed")
+        self.assertEqual(results[self.listed]["reason"], first["reason"])
 
 
 if __name__ == "__main__":

@@ -81,7 +81,7 @@ _CACHE_MISSING = object()
 # Placeholders that are not real shared MX infrastructure and must never form clusters
 NON_CLUSTER_FAMILIES = {"", "No MX", "Null MX", "Error", "Custom"}
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 # Output columns. The email-level CSV and the rows returned by check() carry
 # FIELDNAMES_DOMAIN followed by FIELDNAMES_EMAIL_FLAGS. Callers depend on these
@@ -1974,6 +1974,14 @@ class EmailDomainAnalyzer:
                 result["override_reason"] = "Matched domain_suppressions.csv"
             else:
                 result["override_reason"] = "Matched known-bad domain file"
+            # A listed domain must not read as passing. DNS-based statuses that
+            # are already a problem (Trap, Parked, Invalid, ...) are more
+            # specific and stay; only an otherwise clean status is replaced.
+            # Scoring is unaffected: the known-bad weight comes from override_status.
+            if result.get("status") in ("Valid", "Unknown"):
+                dns_reason = str(result.get("reason", "")).strip()
+                result["status"] = "Suppressed"
+                result["reason"] = result["override_reason"] + (f" (DNS check: {dns_reason})" if dns_reason else "")
             return
         result["override_status"] = ""
         result["override_reason"] = ""
@@ -2777,7 +2785,7 @@ async def check_async(
     One dict per entry, in the order given, with "email" plus the same columns
     as the email-level CSV (FIELDNAMES_DOMAIN + FIELDNAMES_EMAIL_FLAGS). The
     verdict is in row["status"]: Valid, Suspicious, Parked, Disposable, Trap,
-    Invalid or Unknown; row["reason"] says why.
+    Suppressed, Invalid or Unknown; row["reason"] says why.
 
     timeout: seconds allowed for the whole call. Anything unfinished comes back
         as status "Unknown". Set this when calling inside a web request.
