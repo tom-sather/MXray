@@ -35,7 +35,14 @@ At the email level, it also flags:
 - `aiohttp` (async HTTP)
 
 ```bash
-pip install dnspython aiohttp
+pip install -r requirements.txt
+```
+
+Or install directly from GitHub, which adds an `mxray` command taking the same arguments as `python3 MXray.py`:
+
+```bash
+pip install git+https://github.com/Vumedi/MXray
+mxray domains.txt
 ```
 
 ## Usage

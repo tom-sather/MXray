@@ -1,0 +1,28 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "mxray"
+version = "0.1.0"
+description = "High-performance async email domain analyzer for deliverability diagnostics"
+readme = "README.md"
+requires-python = ">=3.8"
+dependencies = [
+    "aiohttp>=3.8.0",
+    "dnspython>=2.2.0",
+]
+
+[project.scripts]
+mxray = "MXray:main"
+
+# MXray.py loads its data files from its own directory, so they must be
+# installed alongside the module.
+[tool.hatch.build.targets.wheel]
+only-include = [
+    "MXray.py",
+    "mx_rules.json",
+    "domain_allowlist.csv",
+    "domain_known_bad.csv",
+    "domain_suppressions.csv",
+]
