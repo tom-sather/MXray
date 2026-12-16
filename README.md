@@ -41,7 +41,7 @@ pip install -r requirements.txt
 Or install directly from GitHub, which adds an `mxray` command taking the same arguments as `python3 MXray.py`:
 
 ```bash
-pip install git+https://github.com/Vumedi/MXray
+pip install git+https://github.com/tom-sather/MXray
 mxray domains.txt
 ```
 
@@ -69,6 +69,43 @@ python3 MXray.py subscribers.csv csv --dns-only
 # Add WHOIS / domain-age enrichment
 python3 MXray.py subscribers.csv csv --whois
 ```
+
+### Use from Python
+
+`MXray.check()` runs the same analysis without reading or writing files and returns a list of dicts, one per entry, in the order given.
+
+```python
+import MXray
+
+rows = MXray.check(["person@example.com", "info@example.org"], timeout=5)
+
+for row in rows:
+    if row["status"] == "Valid" and row["risk_level"] in ("Low", "Medium"):
+        ...  # carry on
+    else:
+        ...  # row["reason"] and row["risk_factors"] say why
+```
+
+Each dict has `email` (the entry as given) followed by every column of the email-level CSV described under [Output](#output).
+
+Check `risk_level` as well as `status`. `status` describes the domain's mail setup; a domain on the known-bad list can still show `Valid` there while `risk_level` is `Critical`.
+
+| Option | Default | Meaning |
+|--------|---------|---------|
+| `timeout` | none | Seconds allowed for the whole call. Domains not finished in time come back with `status` `Unknown` and are checked again on the next call. Set this whenever a person is waiting on the result. |
+| `check_website` | `True` | `False` skips the website fetch (same as `--dns-only`); faster, fewer signals. |
+| `whois` | `False` | Domain-age lookup (same as `--whois`). |
+| `catch_all` | `False` | SMTP catch-all probe (same as `--catch-all`). |
+| `history` | `False` | Read and write the local run-history database. |
+| `dns_qps`, `dns_concurrency` | CLI defaults | DNS throttle. |
+
+Notes:
+
+- An entry with no usable domain comes back with `status` `Invalid` and no lookups made.
+- A lookup that fails or times out returns `Unknown` rather than raising. Decide what `Unknown` means for you; for a signup form, letting the person through and rechecking later is the safe choice.
+- Domain results stay in memory for the life of the process, so repeat checks of common domains are instant. Call `MXray.clear_cache()` to drop them.
+- Inside async code, use `await MXray.check_async(...)`; it takes the same options.
+- Column names are stable. New columns may be added at the end.
 
 ### Parameters
 
@@ -286,6 +323,7 @@ Primary project files live at the repo root.
 - `README.md` — current documentation
 - `mx_rules.json` — MX provider/risk rules
 - `domain_allowlist.csv` / `domain_known_bad.csv` / `domain_suppressions.csv` — local tuning inputs
-- `test_mxray_columns.py` / `test_mxray_patterns.py` / `test_mxray_fixes.py` — unit test suite
+- `pyproject.toml` — packaging, so the repo installs with `pip`
+- `test_mxray_columns.py` / `test_mxray_patterns.py` / `test_mxray_fixes.py` / `test_mxray_check.py` — unit test suite
 
 Older prototype scripts and historical docs are kept in [`legacy/`](legacy).

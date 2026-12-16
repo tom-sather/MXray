@@ -81,6 +81,37 @@ _CACHE_MISSING = object()
 # Placeholders that are not real shared MX infrastructure and must never form clusters
 NON_CLUSTER_FAMILIES = {"", "No MX", "Null MX", "Error", "Custom"}
 
+__version__ = "0.2.0"
+
+# Output columns. The email-level CSV and the rows returned by check() carry
+# FIELDNAMES_DOMAIN followed by FIELDNAMES_EMAIL_FLAGS. Callers depend on these
+# names: add new ones at the end, do not rename or remove existing ones.
+FIELDNAMES_DOMAIN = [
+    "domain", "has_mx", "has_a", "has_spf", "has_dmarc",
+    "mx_category", "mx_provider", "mx_family", "mx_risk_tier", "mx_signal_flags",
+    "website_status", "website_details", "redirect_url",
+    "catch_all_status", "catch_all_details",
+    "is_disposable_mx", "is_trap_mx", "possible_typo_of", "domain_age",
+    "domain_created_at", "domain_age_days", "whois_status", "whois_details",
+    "override_status", "override_reason",
+    "cluster_family", "cluster_size", "cluster_risky_domains", "cluster_risky_ratio", "cluster_flag",
+    "cohort_total_domains", "cohort_typo_ratio", "cohort_risky_cluster_ratio",
+    "cohort_typo_anomaly", "cohort_risky_cluster_anomaly",
+    "historical_seen_before", "historical_last_risk_level", "historical_last_risk_score", "historical_status_changed",
+    "status", "reason", "risk_score", "risk_level", "risk_factors"
+]
+
+# Email-level flags (appended per-row in the email CSV only)
+FIELDNAMES_EMAIL_FLAGS = [
+    "is_role_account", "is_disposamail_pattern", "engagement_risk",
+    "email_risk_score", "email_risk_level", "email_risk_factors",
+    "is_four_word_pattern"
+]
+
+# Parsed override files, keyed by path and reused while the file is unchanged,
+# so building an analyzer per check() call does not re-read them every time.
+_DOMAIN_FILE_CACHE: Dict[str, tuple] = {}
+
 # --------------------------------------------------------
 # Simple in-memory LRU caches (O(1) via OrderedDict)
 # --------------------------------------------------------
@@ -507,6 +538,14 @@ class EmailDomainAnalyzer:
 
     def load_simple_domain_file(self, filename: str) -> Set[str]:
         path = os.path.join(os.path.dirname(__file__), filename)
+        try:
+            stat = os.stat(path)
+            signature = (stat.st_mtime_ns, stat.st_size)
+        except OSError:
+            return set()
+        cached = _DOMAIN_FILE_CACHE.get(path)
+        if cached and cached[0] == signature:
+            return set(cached[1])
         domains: Set[str] = set()
         try:
             with open(path, "r", encoding="utf-8-sig", errors="replace") as f:
@@ -522,6 +561,8 @@ class EmailDomainAnalyzer:
             return set()
         except Exception as e:
             self.logger.warning(f"Failed loading {filename}: {e}")
+            return domains
+        _DOMAIN_FILE_CACHE[path] = (signature, frozenset(domains))
         return domains
 
     def _init_history_db(self, conn: sqlite3.Connection) -> None:
@@ -655,7 +696,7 @@ class EmailDomainAnalyzer:
         resolver.lifetime = QUERY_TIMEOUT
         return resolver
 
-    async def setup(self):
+    async def setup(self, self_test: bool = True, quiet: bool = False):
         if self.session is None:
             # Connection pooling for high concurrency
             connector = aiohttp.TCPConnector(limit=HTTP_CONCURRENCY, ttl_dns_cache=300, ssl=False)
@@ -669,6 +710,9 @@ class EmailDomainAnalyzer:
         if self.resolver is None:
             self.resolver = self._create_resolver()
 
+        if not self_test:
+            return
+
         # DNS self-test
         mx = await self.check_mx("gmail.com")
         a = await self.check_a("gmail.com")
@@ -677,7 +721,8 @@ class EmailDomainAnalyzer:
                 "DNS self-test failed: gmail.com has no MX or A via asyncresolver "
                 "(resolver / network problem)"
             )
-        print(f"\n✅ DNS self-test OK: gmail.com MX={bool(mx)} A={bool(a)}\n")
+        if not quiet:
+            print(f"\n✅ DNS self-test OK: gmail.com MX={bool(mx)} A={bool(a)}\n")
 
     async def cleanup(self):
         if self.session:
@@ -2381,6 +2426,95 @@ class EmailDomainAnalyzer:
         return result
 
     @staticmethod
+    def _unchecked_result(domain: str, reason: str) -> dict:
+        """Row for a domain whose check did not produce a result (timeout or error)."""
+        result = {key: "" for key in FIELDNAMES_DOMAIN}
+        result["domain"] = domain
+        result["status"] = "Unknown"
+        result["reason"] = reason
+        return result
+
+    async def check_entries(self, entries: List[str], timeout: Optional[float] = None) -> List[dict]:
+        """Analyze addresses or domains in memory and return one dict per entry.
+
+        Same analysis as the file pipeline, with no file input or output. Each
+        dict has "email" (the entry as given) plus FIELDNAMES_DOMAIN and
+        FIELDNAMES_EMAIL_FLAGS, in the order the entries were passed.
+
+        timeout is a limit in seconds for the whole call. Domains still being
+        checked when it runs out come back with status "Unknown" and the reason
+        says so; they are not cached, so a later call checks them again.
+        """
+        loop = asyncio.get_running_loop()
+        deadline = None if timeout is None else loop.time() + max(0.0, float(timeout))
+
+        cleaned = [entry.strip() if isinstance(entry, str) else "" for entry in entries]
+        entry_domains = [self.extract_domain(entry) if entry else None for entry in cleaned]
+
+        domain_results: Dict[str, dict] = {}
+        unchecked: Dict[str, dict] = {}
+        to_process: List[str] = []
+        for d in dict.fromkeys(d for d in entry_domains if d):
+            cached_res = DOMAIN_RESULT_CACHE.get(d, _CACHE_MISSING)
+            if cached_res is not _CACHE_MISSING and isinstance(cached_res, dict):
+                # Copy so finalization never mutates the cached baseline.
+                domain_results[d] = dict(cached_res)
+            else:
+                to_process.append(d)
+
+        try:
+            if to_process:
+                await self.setup(self_test=False, quiet=True)
+                tasks = {
+                    asyncio.ensure_future(self.process_domain_pipeline(d)): d
+                    for d in to_process
+                }
+                remaining = None if deadline is None else max(0.0, deadline - loop.time())
+                done, pending = await asyncio.wait(tasks, timeout=remaining)
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+                    for task in pending:
+                        unchecked[tasks[task]] = self._unchecked_result(
+                            tasks[task], f"Check did not finish within {float(timeout):g}s"
+                        )
+                for task in done:
+                    d = tasks[task]
+                    error = task.exception()
+                    if error is not None:
+                        self.logger.error(f"Check failed for {d}: {error}")
+                        unchecked[d] = self._unchecked_result(d, f"Check failed: {error}")
+                        continue
+                    res = task.result()
+                    DOMAIN_RESULT_CACHE.set(d, dict(res))
+                    domain_results[d] = res
+
+            if domain_results:
+                self.finalize_domain_results(domain_results)
+                self.write_history(domain_results)
+        finally:
+            await self.cleanup()
+
+        rows: List[dict] = []
+        for entry, d in zip(cleaned, entry_domains):
+            row = {"email": entry}
+            if d:
+                res = domain_results.get(d) or unchecked.get(d) or {}
+                row.update({key: res.get(key, "") for key in FIELDNAMES_DOMAIN})
+                flags = self.assess_email_flags(entry, [], [], -1, -1, -1, domain_results.get(d))
+            else:
+                # The file pipeline leaves these rows blank. A caller acting on
+                # one row needs a verdict, so say plainly that it is not usable.
+                row.update({key: "" for key in FIELDNAMES_DOMAIN})
+                row["status"] = "Invalid"
+                row["reason"] = "No valid domain in input"
+                flags = self.assess_email_flags(entry, [], [], -1, -1, -1, None)
+            row.update({key: flags.get(key, "") for key in FIELDNAMES_EMAIL_FLAGS})
+            rows.append(row)
+        return rows
+
+    @staticmethod
     def _derive_output_paths(output_csv: str) -> Dict[str, str]:
         """Derive per-artifact output paths by editing only the filename (never parent directories)."""
         parent_dir, filename = os.path.split(output_csv)
@@ -2416,27 +2550,8 @@ class EmailDomainAnalyzer:
         cluster_output_csv = paths["cluster"]
         cohort_output_json = paths["cohort"]
 
-        fieldnames_domain = [
-            "domain", "has_mx", "has_a", "has_spf", "has_dmarc",
-            "mx_category", "mx_provider", "mx_family", "mx_risk_tier", "mx_signal_flags",
-            "website_status", "website_details", "redirect_url",
-            "catch_all_status", "catch_all_details",
-            "is_disposable_mx", "is_trap_mx", "possible_typo_of", "domain_age",
-            "domain_created_at", "domain_age_days", "whois_status", "whois_details",
-            "override_status", "override_reason",
-            "cluster_family", "cluster_size", "cluster_risky_domains", "cluster_risky_ratio", "cluster_flag",
-            "cohort_total_domains", "cohort_typo_ratio", "cohort_risky_cluster_ratio",
-            "cohort_typo_anomaly", "cohort_risky_cluster_anomaly",
-            "historical_seen_before", "historical_last_risk_level", "historical_last_risk_score", "historical_status_changed",
-            "status", "reason", "risk_score", "risk_level", "risk_factors"
-        ]
-
-        # Email-level flags (appended per-row in the email CSV only)
-        fieldnames_email_flags = [
-            "is_role_account", "is_disposamail_pattern", "engagement_risk",
-            "email_risk_score", "email_risk_level", "email_risk_factors",
-            "is_four_word_pattern"
-        ]
+        fieldnames_domain = FIELDNAMES_DOMAIN
+        fieldnames_email_flags = FIELDNAMES_EMAIL_FLAGS
 
         # Engagement column indices (auto-detected from header)
         engagement_col = -1
@@ -2640,6 +2755,74 @@ class EmailDomainAnalyzer:
             if f_in:
                 f_in.close()
             await self.cleanup()
+
+
+# --------------------------------------------------------
+# Library API
+# --------------------------------------------------------
+
+async def check_async(
+    emails,
+    *,
+    timeout: Optional[float] = None,
+    check_website: bool = CHECK_WEBSITE,
+    whois: bool = False,
+    catch_all: bool = False,
+    history: bool = False,
+    dns_qps: float = DNS_QPS,
+    dns_concurrency: int = DNS_CONCURRENCY,
+) -> List[dict]:
+    """Check one or more addresses or domains and return a list of dicts.
+
+    One dict per entry, in the order given, with "email" plus the same columns
+    as the email-level CSV (FIELDNAMES_DOMAIN + FIELDNAMES_EMAIL_FLAGS). The
+    verdict is in row["status"]: Valid, Suspicious, Parked, Disposable, Trap,
+    Invalid or Unknown; row["reason"] says why.
+
+    timeout: seconds allowed for the whole call. Anything unfinished comes back
+        as status "Unknown". Set this when calling inside a web request.
+    check_website: False skips the website fetch (DNS signals only, faster).
+    history: True reads and writes the local run-history database. Off by
+        default so a web process does not write to the package directory.
+
+    Domain results are kept in memory for the life of the process; call
+    clear_cache() to drop them.
+    """
+    if isinstance(emails, str):
+        emails = [emails]
+    analyzer = EmailDomainAnalyzer(
+        enable_catch_all=catch_all,
+        check_website=check_website,
+        enable_whois=whois,
+        dns_concurrency=dns_concurrency,
+        dns_qps=dns_qps,
+        enable_history=history,
+    )
+    return await analyzer.check_entries(list(emails), timeout=timeout)
+
+
+def check(emails, **options) -> List[dict]:
+    """Blocking version of check_async(); takes the same options.
+
+        import MXray
+        for row in MXray.check(["person@example.com"], timeout=5):
+            if row["status"] == "Valid":
+                ...
+    """
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(check_async(emails, **options))
+    raise RuntimeError(
+        "MXray.check() cannot run inside an active event loop; "
+        "use 'await MXray.check_async(...)' there instead."
+    )
+
+
+def clear_cache() -> None:
+    """Drop every in-memory DNS, website, WHOIS and domain result."""
+    for cache in (DNS_CACHE, WEBSITE_CACHE, DOMAIN_RESULT_CACHE, WHOIS_CACHE):
+        cache.cache.clear()
 
 
 # --------------------------------------------------------
