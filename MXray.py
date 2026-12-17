@@ -81,7 +81,7 @@ _CACHE_MISSING = object()
 # Placeholders that are not real shared MX infrastructure and must never form clusters
 NON_CLUSTER_FAMILIES = {"", "No MX", "Null MX", "Error", "Custom"}
 
-__version__ = "0.2.1"
+__version__ = "0.2.2"
 
 # Output columns. The email-level CSV and the rows returned by check() carry
 # FIELDNAMES_DOMAIN followed by FIELDNAMES_EMAIL_FLAGS. Callers depend on these
